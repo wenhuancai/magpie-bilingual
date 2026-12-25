@@ -22,18 +22,80 @@ function expectsCitations(body) {
       block.citations?.enabled || block.citations?.length || block.type === "web_search_tool_result"));
 }
 
-export async function createBridge(options, getKey, { fetcher = fetch, logger = console.warn } = {}) {
+// DSH keeps paragraph separators outside the cache key. Limit reuse without
+// a session ID to this response, including work that's still in flight.
+function streamTranslator(translate, config, session, report) {
+  if (!config.cacheEntries || !config.cacheTTL) return translate;
+  const pending = new Map();
+  const completed = session ? null : new MemoryCache(config.cacheTTL, config.cacheEntries);
+  return async (text) => {
+    // Preserve indentation on code lines. Fast mode often leaves a single
+    // space in front of the next sentence after emitting punctuation.
+    const prefix = text.match(/^ {1,3}(?=\S)/)?.[0] ?? "";
+    const source = text.slice(prefix.length).trimEnd();
+    if (!source) return text;
+    const suffix = text.slice(prefix.length + source.length);
+    const cached = completed?.get(source) ?? pending.get(source);
+    if (cached !== undefined) {
+      report("cache_hit");
+      return prefix + (await cached) + suffix;
+    }
+    const task = translate(source);
+    pending.set(source, task);
+    try {
+      const result = await task;
+      completed?.set(source, result);
+      return prefix + result + suffix;
+    } finally {
+      pending.delete(source);
+    }
+  };
+}
+
+function* inputTexts(body, translateSystem) {
+  function* texts(content) {
+    if (typeof content === "string") yield content;
+    else if (Array.isArray(content)) {
+      for (const block of content) {
+        if (block?.type === "text" && typeof block.text === "string") yield block.text;
+      }
+    }
+  }
+  for (const message of body.messages) {
+    if (message.role === "user") yield* texts(message.content);
+  }
+  if (translateSystem) yield* texts(body.system);
+}
+
+// Hash the client-visible prefix before translating or restoring any turns.
+function historyContexts(body, session, target) {
+  let prefix = digest(session + ":" + target);
+  const contexts = [];
+  for (const { role, content } of body.messages) {
+    contexts.push(prefix);
+    const blocks = typeof content === "string" ? [{ type: "text", text: content }] : content;
+    const normalized = Array.isArray(blocks) ? blocks.map((block) =>
+      block?.type === "text" ? ["text", block.text] : block) : blocks;
+    prefix = digest(prefix + JSON.stringify([role, normalized]));
+  }
+  contexts.push(prefix);
+  return contexts;
+}
+
+export async function createBridge(options, getKey, { fetcher = fetch, logger = console.warn, onMetric } = {}) {
   const config = await configuration(options);
   const routes = new Map(Object.entries({ ...config.formerAliases, ...config.targetModels }));
   const history = new MemoryCache(config.cacheTTL, config.cacheEntries);
+  const uniqueHistory = new MemoryCache(config.cacheTTL, config.cacheEntries);
   const active = new Set();
   const metrics = {};
   function report(code, data = {}) {
+    onMetric?.(code, data);
     metrics[code] = (metrics[code] ?? 0) + 1;
     for (const [key, value] of Object.entries(data)) {
       if (typeof value === "number" && Number.isFinite(value)) metrics[key] = (metrics[key] ?? 0) + value;
     }
-    if (config.logLevel === "info" || config.logLevel === "error" && /failure|fallback|miss|passthrough/.test(code)) {
+    if (config.logLevel === "info" || config.logLevel === "error" && /failure|fallback|history_miss|passthrough/.test(code)) {
       logger(JSON.stringify({ component: "bilingual", code, ...data }));
     }
   }
@@ -65,17 +127,26 @@ export async function createBridge(options, getKey, { fetcher = fetch, logger = 
       }
       const sessionId = request.headers.get("x-magpie-session") || body.metadata?.user_id;
       const session = typeof sessionId === "string" && sessionId ? digest(sessionId) : "";
-      const restoreEnglish = (text) => {
+      const reuse = config.enable && session && config.cacheEntries && config.cacheTTL;
+      const contexts = reuse && config.outputTranslation ? historyContexts(body, session, target) : [];
+      const historyKey = (text) => session + ":" + target + ":" + digest(text);
+      const restoreEnglish = (text, index, block) => {
         if (!session) { if (hasChinese(text)) report("history_session_missing"); return text; }
-        const previous = history.get(`${session}:${digest(text)}`);
-        if (previous === undefined && hasChinese(text)) report("history_miss");
+        const key = historyKey(text);
+        const exact = history.get(contexts[index] + ":" + block + ":" + key);
+        // A truncated history can lack the original prefix. Only use an unambiguous match.
+        const previous = exact === undefined ? uniqueHistory.get(key) : exact;
+        if (!previous && hasChinese(text)) report("history_miss");
         return previous ?? text;
       };
+      const toEnglish = reuse && config.inputTranslation
+        ? await translate.prepareInput(inputTexts(body, config.translateSystem), session, signal)
+        : (text) => translate(text, "en", signal, session);
       await transformRequestBody(body, {
         enable: config.enable,
         inputTranslation: config.inputTranslation,
         translateSystem: config.translateSystem,
-        toEnglish: (text) => translate(text, "en", signal, session),
+        toEnglish,
         restoreEnglish,
       });
       body.model = target;
@@ -96,21 +167,30 @@ export async function createBridge(options, getKey, { fetcher = fetch, logger = 
       const outputHeaders = new Headers(response.headers);
       outputHeaders.delete("content-length");
       outputHeaders.delete("content-encoding");
-      const remember = (text, result) => {
-        if (session && result !== text) history.set(`${session}:${digest(result)}`, text);
+      const remember = (text, result, block) => {
+        if (!reuse || result === text) return;
+        const key = historyKey(result);
+        const location = contexts.at(-1) + ":" + block + ":" + key;
+        for (const [cache, id] of [[history, location], [uniqueHistory, key]]) {
+          const previous = cache.get(id);
+          cache.set(id, previous === undefined || previous === text ? text : null);
+        }
       };
-      const toChinese = async (text) => {
+      const streamMode = body.stream && !expectsCitations(body) ? config.streamMode : "quality";
+      const translateReply = (text) => translate(text, "zh", signal, session, streamMode !== "quality");
+      const translateOutput = body.stream ? streamTranslator(translateReply, config, session, report) : translateReply;
+      const toChinese = async (text, block) => {
         let result;
         try {
-          result = await translate(text, "zh", signal, session);
+          result = await translateOutput(text);
         } catch {
           signal.throwIfAborted();
           if (config.outputFallback === "error") throw new Error("BILINGUAL_OUTPUT_TRANSLATION_FAILED");
           report("translation_fallback");
-          result = `${text}\n\n[翻译暂不可用，以上为原文。]`;
+          result = text + "\n\n[翻译暂不可用，以上为原文。]";
           outputHeaders.set("x-bilingual-translation-fallback", "true");
         }
-        if (!body.stream) remember(text, result);
+        if (!body.stream) remember(text, result, block);
         return result;
       };
       if (!response.ok || !config.enable || !config.outputTranslation || path.endsWith("/count_tokens")) {
@@ -125,8 +205,9 @@ export async function createBridge(options, getKey, { fetcher = fetch, logger = 
         streaming = true;
         return new Response(translateStream(response.body, toChinese, signal, config.maxTextChars, report,
           () => controller.abort(), finish, {
-            streamMode: expectsCitations(body) ? "quality" : config.streamMode,
+            streamMode,
             chunkChars: config.translator.chunkChars,
+            concurrency: config.translator.concurrency,
             remember,
           }), { status: response.status, headers: outputHeaders });
       }

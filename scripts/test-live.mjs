@@ -7,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createServer } from "node:net";
 import { discoverGateway } from "../src/config.mjs";
 import { loadCatalog } from "../src/catalog.mjs";
+import { testEnvironment } from "./test-environment.mjs";
 
 const target = process.argv[2];
 if (!target) throw new Error("Pass an enabled native model ID as the argument.");
@@ -23,18 +24,17 @@ await new Promise((resolveClose) => socket.close(resolveClose));
 const sandbox = await mkdtemp(join(tmpdir(), "bilingual-live-"));
 const configDirectory = join(sandbox, ".config", "magpie");
 const binary = process.env.MAGPIE_BIN || "/Applications/magpie.app/Contents/MacOS/magpie";
-const env = { ...process.env, HOME: sandbox, XDG_CONFIG_HOME: join(sandbox, ".config"),
-  XDG_CACHE_HOME: join(sandbox, ".cache"), MAGPIE_ADDR: `127.0.0.1:${port}` };
+const env = testEnvironment(sandbox, port);
 let server;
 try {
   await mkdir(configDirectory, { recursive: true });
   await writeFile(join(configDirectory, "settings.json"), JSON.stringify({ port }));
   await writeFile(join(configDirectory, "plugins.json"), JSON.stringify({
     plugins: [{
-      spec: resolve("test/host-fixture.mjs"),
+      spec: resolve("test/fixtures/host.mjs"),
       options: { gateway: `http://127.0.0.1:${port}`, targetModels: { test: "p0-native/test" },
         translator: { baseURL: "https://translator.example", trustedOrigins: ["https://translator.example"], model: "fixture" } },
-    }, { spec: resolve("test/native-fixture.mjs"), options: { gateway, targetModel: target } }],
+    }, { spec: resolve("test/fixtures/native.mjs"), options: { gateway, targetModel: target } }],
   }));
   await writeFile(join(configDirectory, "plugin-auth.json"),
     JSON.stringify({ bilingual: { type: "api", key: "fixture-not-a-secret" },

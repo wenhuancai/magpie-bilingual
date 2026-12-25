@@ -1,5 +1,5 @@
-import Plugin from "../index.mjs";
-import { createBridge } from "../src/bridge.mjs";
+import Plugin from "../../index.mjs";
+import { createBridge } from "../../src/bridge.mjs";
 
 export default async function HostFixture(input, options) {
   const hooks = await Plugin(input, { ...options, catalogPort: 0 });
@@ -13,7 +13,7 @@ export default async function HostFixture(input, options) {
         if (english && !["你好", "请调用工具"].includes(source.trim())) return new Response("", { status: 400 });
         const translated = english
           ? source.trim() === "请调用工具"
-            ? "Call the p0_echo tool with value 'Hello friend'. Do not respond with plain text before calling it. After the tool returns, reply with exactly: Hello friend."
+            ? "Call the provided tool with value 'Hello friend'. Do not respond with plain text before calling it. After the tool returns, reply with exactly: Hello friend."
             : "Reply with exactly: Hello friend."
           : "你好，朋友。";
         return Response.json({ choices: [{ finish_reason: "stop", message: { content: translated } }] });

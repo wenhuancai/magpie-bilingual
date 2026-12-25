@@ -32,6 +32,7 @@ test("classic page script initializes providers and saved switches", async () =>
   assert.equal(node("enabled").checked, true);
   assert.equal(node("input-translation").checked, true);
   assert.equal(node("stream-mode").value, "balanced");
+  assert.equal(node("persistent-cache").checked, false);
   assert.equal(node("stream-mode").disabled, false);
   assert.equal(node("save").disabled, false);
 });
@@ -136,12 +137,15 @@ test("settings page links master switch, preview notice, route tabs, and dirty s
   assert.equal(node("stream-mode").disabled, false);
   node("stream-mode").value = "fast";
   node("stream-mode").dispatch("change");
+  node("persistent-cache").checked = true;
+  node("persistent-cache").dispatch("change");
 
   node("settings").dispatch("submit");
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(saved().targetModels.review, "codex/gpt-5.4-mini");
   assert.equal(saved().previewInput, false);
   assert.equal(saved().streamMode, "fast");
+  assert.equal(saved().persistentCache, true);
   assert.equal(node("preview-notice").hidden, true);
   assert.equal(node("status").dataset.tone, "success");
 });

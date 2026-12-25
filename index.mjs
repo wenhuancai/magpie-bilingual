@@ -1,6 +1,7 @@
 import { createBridge } from "./src/bridge.mjs";
 import { configuration } from "./src/config.mjs";
 import { proxyModels } from "./src/catalog.mjs";
+import { recordMetric } from "./src/translation-stats.mjs";
 import { startPageService } from "./src/page-service.mjs";
 
 export default async function BilingualBridge(input, options = {}) {
@@ -30,7 +31,7 @@ export default async function BilingualBridge(input, options = {}) {
         const bridge = await createBridge(options, async () => {
           const auth = await getAuth();
           return auth?.type === "api" ? auth.key : undefined;
-        });
+        }, { onMetric: recordMetric });
         return { baseURL: "https://bilingual.invalid/v1", apiKey: "bilingual-local", fetch: bridge.fetch };
       },
     },

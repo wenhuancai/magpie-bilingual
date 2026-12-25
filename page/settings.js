@@ -89,6 +89,7 @@ export function makeOptions(current, form) {
     translator,
     enable: form.enable,
     previewInput: form.previewInput ?? false,
+    persistentCache: form.persistentCache ?? current.persistentCache ?? false,
     inputTranslation: form.inputTranslation,
     outputTranslation: form.outputTranslation,
     streamMode: form.streamMode ?? current.streamMode ?? "balanced",

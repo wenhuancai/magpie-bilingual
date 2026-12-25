@@ -66,8 +66,8 @@
         </div>
         <label class="stream-mode">流式回复翻译模式
           <select id="stream-mode">
-            <option value="fast">极速 · 逐句翻译，请求较多</option>
-            <option value="balanced" selected>均衡 · 按段翻译，长段提前显示</option>
+            <option value="fast">极速 · 逐句校验后显示，请求较多</option>
+            <option value="balanced" selected>均衡 · 按段翻译，整段校验后显示</option>
             <option value="quality">质量 · 等完整文本块再翻译</option>
           </select>
         </label>
@@ -77,8 +77,10 @@
           <summary>高级与调试</summary>
           <div class="advanced-body">
             <div class="switches">
+              <label><input id="persistent-cache" type="checkbox"><span><strong>在本机保存译文</strong><small>同一会话重启后可复用。译文以明文保存在本机，关闭后停止读写。清理会删除所有会话的磁盘译文。</small></span></label>
               <label><input id="preview-input" type="checkbox"><span><strong>仅预览发出的译文（调试模式）</strong><small>开启期间，对话仅回显处理后的请求文本，不调用工作模型。用于核对英文译文与代码保留效果；排查后请关闭并保存。</small></span></label>
             </div>
+            <button id="clear-cache" type="button">清理本地译文</button>
           </div>
         </details>
       </section>

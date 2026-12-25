@@ -5,6 +5,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:net";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
+import { testEnvironment } from "./test-environment.mjs";
 
 const binary = process.env.MAGPIE_BIN || "/Applications/magpie.app/Contents/MacOS/magpie";
 const socket = createServer().listen(0, "127.0.0.1");
@@ -12,13 +13,7 @@ await once(socket, "listening");
 const port = socket.address().port;
 await new Promise((done) => socket.close(done));
 const sandbox = await mkdtemp(join(tmpdir(), "bilingual-p0-"));
-const env = {
-  ...process.env,
-  HOME: sandbox,
-  XDG_CONFIG_HOME: join(sandbox, ".config"),
-  XDG_CACHE_HOME: join(sandbox, ".cache"),
-  MAGPIE_ADDR: "127.0.0.1:" + port,
-};
+const env = testEnvironment(sandbox, port);
 function command(...args) {
   const result = spawnSync(binary, args, { env, encoding: "utf8", timeout: 45000, input: "" });
   if (result.error || result.status !== 0) throw new Error("P0_HOST_COMMAND_FAILED: " + args[0]);

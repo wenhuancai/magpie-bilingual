@@ -11,13 +11,13 @@ const ALLOWED_BLOCKS = new Set([
 ]);
 
 export async function transformContent(content, transform) {
-  if (typeof content === "string") return transform(content);
+  if (typeof content === "string") return transform(content, 0);
   if (!Array.isArray(content)) throw new Error("BILINGUAL_INVALID_CONTENT");
   const result = [];
   for (const block of content) {
     if (!block || typeof block.type !== "string") throw new Error("BILINGUAL_INVALID_CONTENT");
     result.push(block.type === "text" && typeof block.text === "string"
-      ? { ...block, text: await transform(block.text) }
+      ? { ...block, text: await transform(block.text, result.length) }
       : block);
   }
   return result;
@@ -25,11 +25,11 @@ export async function transformContent(content, transform) {
 
 export async function transformRequestBody(body, { enable, inputTranslation, translateSystem, toEnglish, restoreEnglish }) {
   if (!enable) return;
-  for (const message of body.messages) {
+  for (const [index, message] of body.messages.entries()) {
     if (message.role === "user" && inputTranslation) {
       message.content = await transformContent(message.content, toEnglish);
     } else if (message.role === "assistant") {
-      message.content = await transformContent(message.content, restoreEnglish);
+      message.content = await transformContent(message.content, (text, block) => restoreEnglish(text, index, block));
     }
   }
   if (translateSystem && inputTranslation && body.system !== undefined) {
@@ -86,10 +86,10 @@ export async function transformAssistantPayload(result, toChinese, report) {
   if (result?.type !== "message" || result.role !== "assistant" || !Array.isArray(result.content)) {
     throw new Error("BILINGUAL_INVALID_RESPONSE");
   }
-  for (const block of result.content) {
+  for (const [index, block] of result.content.entries()) {
     if (block.type === "text" && typeof block.text === "string") {
       if (block.citations?.length) report("citations_passthrough");
-      else block.text = await toChinese(block.text);
+      else block.text = await toChinese(block.text, index);
     }
   }
   return result;
@@ -131,7 +131,7 @@ export function passthroughResponse(response, headers, signal, cancelUpstream, f
   }), { status: response.status, statusText: response.statusText, headers });
 }
 
-async function* readFrames(body, signal, maxFrameBytes) {
+export async function* readFrames(body, signal, maxFrameBytes, remainingBytes = Infinity) {
   const reader = body.getReader();
   const decoder = new TextDecoder("utf-8", { fatal: true });
   let buffer = "";
@@ -142,6 +142,8 @@ async function* readFrames(body, signal, maxFrameBytes) {
       signal.throwIfAborted();
       const { value, done } = await reader.read();
       signal.throwIfAborted();
+      remainingBytes -= value?.byteLength ?? 0;
+      if (remainingBytes < 0) throw new Error("BILINGUAL_BODY_TOO_LARGE");
       buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
       let match;
       while ((match = /\r?\n\r?\n/.exec(buffer))) {
@@ -155,6 +157,7 @@ async function* readFrames(body, signal, maxFrameBytes) {
     if (buffer.trim()) throw new Error("BILINGUAL_SSE_TRUNCATED");
   } finally {
     signal.removeEventListener("abort", abort);
+    void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 }
@@ -182,7 +185,6 @@ function parseFrame(raw) {
 function* writeText(block, text) {
   if (!block.started) {
     block.started = true;
-    block.raw = [];
     yield frameFor({ ...block.start, content_block: { ...block.start.content_block, text: "" } });
   }
   if (text) {
@@ -191,14 +193,15 @@ function* writeText(block, text) {
   }
 }
 
-async function* streamText(block, text, translate) {
+function* streamText(block, text) {
   if (!block.segments) return;
   for (const piece of block.segments.append(text)) {
-    yield* writeText(block, await translate(piece));
+    block.raw = null;
+    yield { block, text: piece };
   }
 }
 
-async function* transformSSE(body, translate, signal, maxTextChars, report, { streamMode, chunkChars, remember }) {
+async function* streamEvents(body, signal, maxTextChars, report, { streamMode, chunkChars }) {
   let started = false;
   let stopped = false;
   let current;
@@ -242,7 +245,7 @@ async function* transformSSE(body, translate, signal, maxTextChars, report, { st
         throw new Error("BILINGUAL_TEXT_TOO_LARGE");
       } else if (streamMode !== "quality" && event.content_block.citations == null) {
         current.segments = new StreamSegments(streamMode, chunkChars);
-        yield* streamText(current, current.text, translate);
+        yield* streamText(current, current.text);
       }
       continue;
     }
@@ -271,20 +274,19 @@ async function* transformSSE(body, translate, signal, maxTextChars, report, { st
         if (current.text.length > maxTextChars || current.bytes > maxTextChars * 64) {
           throw new Error("BILINGUAL_TEXT_TOO_LARGE");
         }
-        if (!current.started) current.raw.push(raw);
+        current.raw?.push(raw);
         if (current.passthrough) {
           // An unannounced citation may arrive after a prefix is already visible.
           // Flush the uncommitted source once, then preserve every remaining event.
-          if (current.started) {
+          if (!current.raw) {
             if (current.segments) {
-              yield* writeText(current, current.segments.tail());
+              yield { block: current, original: current.segments.tail() };
               current.segments = null;
             }
-            if (event.delta.type === "text_delta") current.output += event.delta.text;
-            yield raw;
+            yield { block: current, raw, original: event.delta.text ?? "" };
           }
         } else {
-          yield* streamText(current, event.delta.text, translate);
+          yield* streamText(current, event.delta.text);
         }
       }
       continue;
@@ -295,15 +297,14 @@ async function* transformSSE(body, translate, signal, maxTextChars, report, { st
       if (current.type === "text") {
         if (current.passthrough) {
           report("citations_passthrough");
-          yield* current.raw;
+          if (current.raw) yield* current.raw;
         } else {
           const tail = current.segments?.tail() ?? current.text;
-          yield* writeText(current, tail ? await translate(tail) : "");
+          if (tail || current.raw) yield { block: current, text: tail };
         }
-        if (current.started) remember?.(current.text, current.output);
       }
+      yield { block: current, stop: raw };
       current = undefined;
-      yield raw;
       continue;
     }
 
@@ -326,8 +327,51 @@ async function* transformSSE(body, translate, signal, maxTextChars, report, { st
   if (!stopped) throw new Error("BILINGUAL_SSE_TRUNCATED");
 }
 
+// Queue only a bounded number of reads. The head can be delivered even if
+// the next upstream frame has not arrived, and only the consumer writes SSE.
+async function* orderedFrames(events, translate, signal, { concurrency = 1, remember }) {
+  const pending = [];
+  let failed = false;
+  function schedule() {
+    const task = events.next().then(async ({ value, done }) => {
+      signal.throwIfAborted();
+      if (failed || done || !value.text) return value;
+      return { block: value.block, text: await translate(value.text) };
+    });
+    // Later jobs can fail before their turn. Observe the rejection immediately.
+    pending.push(task.catch((error) => {
+      failed = true;
+      return { error };
+    }));
+  }
+  try {
+    schedule();
+    while (pending.length) {
+      const event = await pending.shift();
+      signal.throwIfAborted();
+      if (!event) return;
+      if (event.error) throw event.error;
+      if (typeof event === "string") {
+        yield event;
+      } else if (event.stop) {
+        if (event.block.started) remember?.(event.block.text, event.block.output, event.block.index);
+        yield event.stop;
+      } else if (event.raw) {
+        event.block.output += event.original;
+        yield event.raw;
+      } else {
+        yield* writeText(event.block, event.text ?? event.original);
+      }
+      while (!failed && pending.length < concurrency) schedule();
+    }
+  } finally {
+    void events.return().catch(() => {});
+  }
+}
+
 export function translateStream(body, translate, signal, maxTextChars, report, cancel, finish, options = { streamMode: "quality" }) {
-  const iterator = transformSSE(body, translate, signal, maxTextChars, report, options);
+  const events = streamEvents(body, signal, maxTextChars, report, options);
+  const iterator = orderedFrames(events, translate, signal, options);
   let cancelled = false;
   return new ReadableStream({
     async pull(controller) {

@@ -24,6 +24,7 @@ function readForm() {
     translatorModel: element("translator-model").value.trim(),
     enable: element("enabled").checked,
     previewInput: element("preview-input").checked,
+    persistentCache: element("persistent-cache").checked,
     inputTranslation: element("input-translation").checked,
     outputTranslation: element("output-translation").checked,
     streamMode: element("stream-mode").value,
@@ -273,6 +274,7 @@ async function start() {
   element("translator-model").value = current.translator?.model ?? (element("base-url").value === "https://api.deepseek.com" ? "deepseek-flash" : "");
   element("enabled").checked = current.enable !== false;
   element("preview-input").checked = current.previewInput === true;
+  element("persistent-cache").checked = current.persistentCache === true;
   element("advanced").open = current.previewInput === true;
   element("input-translation").checked = current.inputTranslation !== false;
   element("output-translation").checked = current.outputTranslation !== false;
@@ -328,7 +330,17 @@ async function start() {
   element("apply-route").addEventListener("click", () => {
     try { applyRoute(); } catch (error) { status(error.message, "error"); }
   });
-  for (const id of ["base-url", "translator-model", "enabled", "preview-input", "input-translation", "output-translation", "stream-mode"]) {
+  const clear = element("clear-cache");
+  clear.addEventListener("click", async () => {
+    clear.disabled = true;
+    try {
+      await magpie.clearTranslations();
+      status("已清理本机保存的译文。", "success");
+    } catch {
+      status("清理失败，请检查插件服务后重试。", "error");
+    } finally { clear.disabled = false; }
+  });
+  for (const id of ["base-url", "translator-model", "enabled", "preview-input", "persistent-cache", "input-translation", "output-translation", "stream-mode"]) {
     element(id).addEventListener("input", syncForm);
     element(id).addEventListener("change", syncForm);
   }

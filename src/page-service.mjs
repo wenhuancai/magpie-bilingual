@@ -5,6 +5,8 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { loadCatalog, publishedAliases } from "./catalog.mjs";
+import { todayStats } from "./translation-stats.mjs";
+import { clearTranslations } from "./translation-cache.mjs";
 
 const pageFile = (name) => readFile(new URL("../page/" + name, import.meta.url), "utf8");
 
@@ -67,6 +69,15 @@ export async function pageHandler(gateway, port, aliases) {
     const headers = {
       "cache-control": "no-store", "referrer-policy": "no-referrer", "x-content-type-options": "nosniff",
     };
+    if (request.method === "POST" && url.pathname === "/" + catalogPath + "/clear" && source === "null") {
+      const cors = { ...headers, "access-control-allow-origin": "null" };
+      try {
+        await clearTranslations();
+        return new Response(null, { status: 204, headers: cors });
+      } catch {
+        return new Response(null, { status: 500, headers: cors });
+      }
+    }
     if (request.method === "POST" && url.pathname === "/" + catalogPath + "/sync" && source === "null") {
       const cors = { ...headers, "access-control-allow-origin": "null" };
       // Reject saves that raced a host restart. The client cannot supply CLI arguments.
@@ -81,6 +92,14 @@ export async function pageHandler(gateway, port, aliases) {
         "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
           + "connect-src 'self' " + origin + "; frame-ancestors 'self' wails: http://wails.localhost https://wails.localhost; base-uri 'none'; form-action 'none'",
       } });
+    }
+    if (url.pathname === "/" + catalogPath + "/stats") {
+      const cors = { ...headers, "access-control-allow-origin": "null" };
+      try {
+        return Response.json(await todayStats(), { headers: cors });
+      } catch {
+        return new Response(null, { status: 503, headers: cors });
+      }
     }
     if (url.pathname !== "/" + catalogPath) return new Response(null, { status: 404 });
     return Response.json(await loadCatalog(gateway), { headers: { ...headers, "access-control-allow-origin": "null" } });

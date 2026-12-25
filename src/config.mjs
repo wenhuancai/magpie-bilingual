@@ -67,7 +67,7 @@ export async function configuration(options = {}) {
   const formerAliases = Object.fromEntries(Object.entries(options.formerAliases ?? {})
     .filter(([alias, target]) => ALIAS_PATTERN.test(alias) && selected.has(target) && !Object.hasOwn(targetModels, alias)));
 
-  for (const key of ["enable", "inputTranslation", "outputTranslation", "translateSystem", "previewInput"]) {
+  for (const key of ["enable", "inputTranslation", "outputTranslation", "translateSystem", "previewInput", "persistentCache"]) {
     if (options[key] !== undefined && typeof options[key] !== "boolean") throw new Error("BILINGUAL_INVALID_CONFIG");
   }
   if (!["english", "error"].includes(options.outputFallback ?? "english")) throw new Error("BILINGUAL_INVALID_CONFIG");
@@ -92,6 +92,7 @@ export async function configuration(options = {}) {
     maxBodyBytes: integer(options.maxBodyBytes, 20 * 1024 * 1024, 1024, 100 * 1024 * 1024),
     cacheTTL: integer(options.cacheTTL, 1800000, 0, 86400000),
     cacheEntries: integer(options.cacheEntries, 256, 0, 10000),
+    persistentCache: options.persistentCache ?? false,
     outputFallback: options.outputFallback ?? "english",
     logLevel: options.logLevel ?? "error",
     translator: {

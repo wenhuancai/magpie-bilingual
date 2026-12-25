@@ -95,9 +95,10 @@ export class StreamSegments {
         yield this.paragraph;
         this.paragraph = "";
       }
-      if (!this.paragraph && !this.holdLine && (this.mode === "fast" || this.line.length >= this.limit)) {
-        let boundary;
-        while ((boundary = proseBoundary(this.line, this.mode, this.limit)) > 0) {
+      if (!this.paragraph && !this.holdLine) {
+        while (this.mode === "fast" || this.line.length >= this.limit) {
+          const boundary = proseBoundary(this.line, this.mode, this.limit);
+          if (!boundary) break;
           yield this.line.slice(0, boundary);
           this.line = this.line.slice(boundary);
         }

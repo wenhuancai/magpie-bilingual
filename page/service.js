@@ -32,6 +32,15 @@
     ready: call("hello").then(theme),
     read: (name) => call("read", { name }),
     options: { get: () => call("options.get"), set: (options) => call("options.set", { options }) },
+    async stats() {
+      const response = await fetch(endpoint + "/stats", { redirect: "error", signal: AbortSignal.timeout(5000) });
+      if (!response.ok) throw new Error("统计暂不可用");
+      return response.json();
+    },
+    async clearTranslations() {
+      const response = await fetch(endpoint + "/clear", { method: "POST", redirect: "error", signal: AbortSignal.timeout(5000) });
+      if (!response.ok) throw new Error("清理失败");
+    },
     async syncModels(targets) {
       const aliases = Object.keys(targets).sort();
       const body = JSON.stringify(aliases);

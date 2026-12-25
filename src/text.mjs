@@ -73,8 +73,9 @@ export function protect(text) {
     restore(translated) {
       if (typeof translated !== "string" || !translated.trim()) throw new Error("BILINGUAL_EMPTY_TRANSLATION");
       const actualTokens = translated.match(exactTokenPattern) ?? [];
+      const actual = new Set(actualTokens);
       const hasExactTokens = actualTokens.length === expectedTokens.length
-        && expectedTokens.every((token) => actualTokens.filter((found) => found === token).length === 1);
+        && expectedTokens.every((token) => actual.has(token));
       const hasStrayMarker = translated.replace(exactTokenPattern, "").includes("__BP_");
       if (!hasExactTokens || hasStrayMarker) {
         throw new Error("BILINGUAL_PLACEHOLDER_MISMATCH");

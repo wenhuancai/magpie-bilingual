@@ -5,6 +5,7 @@ import { createBridge } from "../src/bridge.mjs";
 import { configuration, validateGateway } from "../src/config.mjs";
 import { createTranslator } from "../src/translator.mjs";
 import { protect, splitText, MemoryCache } from "../src/text.mjs";
+import { StreamSegments } from "../src/stream-segments.mjs";
 
 const target = "codex/test";
 const options = {
@@ -285,6 +286,7 @@ test("configuration rejects secrets in options, unsafe origins and recursive rou
     { targetModels: { test: "bilingual/test" } },
     { targetModels: { test: "group/auto" } },
     { timeoutMs: -1 },
+    { streamMode: "unknown" },
   ]) await assert.rejects(configuration(invalid));
 });
 
@@ -504,6 +506,146 @@ test("DeepSeek Flash translates Markdown prose and skips chunks without source-l
 });
 
 const translationResponse = (content) => Response.json({ choices: [{ message: { content } }] });
+
+const streamRequest = { stream: true, messages: [{ role: "user", content: "Hello" }] };
+const readEvents = (text) => text.split("\n").filter((line) => line.startsWith("data:")).map((line) => JSON.parse(line.slice(5)));
+const deltas = (events) => events.filter((event) => event.delta?.type === "text_delta").map((event) => event.delta.text);
+
+for (const [mode, separator] of [["balanced", "\n\n"], ["fast", " "]]) {
+  test(mode + " emits Chinese before block stop and restores the whole assistant turn", { timeout: 3000 }, async () => {
+    const events = textStream("Here is the result." + separator);
+    const encoder = new TextEncoder();
+    let send;
+    let finish;
+    const instance = await fixture({
+      config: mode === "balanced" ? {} : { streamMode: mode },
+      upstream: (init) => !JSON.parse(init.body).stream ? Response.json(message([])) : new Response(new ReadableStream({
+        start(controller) {
+          send = (event) => controller.enqueue(encoder.encode(frame(event)));
+          finish = () => controller.close();
+          events.slice(0, 3).forEach(send);
+        },
+      }), { headers: { "content-type": "text/event-stream" } }),
+    });
+    const headers = { "x-magpie-session": "stream-test" };
+    const response = await instance.request(streamRequest, headers);
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let output = "";
+    while (!output.includes("这是结果。")) {
+      const { value, done } = await reader.read();
+      assert.equal(done, false);
+      output += value;
+    }
+    assert.equal(instance.calls.translations.length, 1);
+    assert.ok(!output.includes("content_block_stop"));
+    send(textStream()[2]);
+    events.slice(3).forEach(send);
+    finish();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      output += value;
+    }
+    const result = readEvents(output);
+    assert.equal(result.filter((event) => event.type === "content_block_start").length, 1);
+    assert.equal(result.filter((event) => event.type === "content_block_stop").length, 1);
+    const combined = deltas(result).join("");
+    assert.equal(combined, "这是结果。" + separator + "这是结果。");
+    assert.equal(result.at(-1).type, "message_stop");
+    const followUp = await instance.request({ messages: [{ role: "assistant", content: combined }] }, headers);
+    assert.equal(instance.calls.upstream[1].body.messages[0].content, "Here is the result." + separator + "Here is the result.");
+    await followUp.body.cancel();
+  });
+}
+
+test("quality and citation-enabled streams wait for a full block", async () => {
+  const text = "First paragraph.\n\nSecond paragraph.";
+  const quality = await fixture({ config: { streamMode: "quality" }, upstream: () => streamResponse(textStream(text)),
+    translate: () => translationResponse("第一段。\n\n第二段。") });
+  const output = await (await quality.request(streamRequest)).text();
+  assert.deepEqual(deltas(readEvents(output)), ["第一段。\n\n第二段。"]);
+  assert.equal(quality.calls.translations[0].messages[1].content, text);
+  const events = textStream(text);
+  events.splice(3, 0, { type: "content_block_delta", index: 0, delta: { type: "citations_delta", citation: { type: "char_location" } } });
+  const cited = await fixture({ upstream: () => streamResponse(events) });
+  const response = await cited.request({ ...streamRequest, tools: [{ type: "web_search_20250305" }] });
+  assert.equal(await response.text(), events.map(frame).join(""));
+  assert.equal(cited.calls.translations.length, 0);
+});
+
+test("a late citation after an emitted paragraph preserves the remaining events exactly once", async () => {
+  const events = textStream("Here is the result.\n\nOriginal text.");
+  const citation = { type: "content_block_delta", index: 0, delta: { type: "citations_delta", citation: { type: "char_location" } } };
+  events.splice(3, 0, citation, textStream(" More.")[2]);
+  const instance = await fixture({ upstream: () => streamResponse(events) });
+  const result = readEvents(await (await instance.request(streamRequest)).text());
+  assert.deepEqual(deltas(result), ["这是结果。\n\n", "Original text.", " More."]);
+  assert.deepEqual(result.filter((e) => e.delta?.type === "citations_delta"), [citation]);
+  assert.equal(instance.calls.translations.length, 1);
+});
+
+test("arbitrary fragments preserve fences, tables, commands, inline spans and long prose", () => {
+  const fence = "\x60\x60\x60js\r\nconst label = 'Secret. Value.';\r\n\r\nconsole.log(label);\r\n\x60\x60\x60\r\n";
+  const table = "| Name | Notes |\n|---|---|\n| Example | First. Second. |\n\n";
+  const inline = "Use \x60one. two\x60 and [this link](https://example.org).\n";
+  const command = "git commit -m 'One. Two.'\n";
+  const text = "Example.\n\n" + fence + table + inline + command + "long prose 🐦 ".repeat(60);
+  for (const mode of ["fast", "balanced"]) {
+    for (const width of [1, 7, text.length]) {
+      const segments = new StreamSegments(mode, 100);
+      const parts = [];
+      for (let i = 0; i < text.length; i += width) parts.push(...segments.append(text.slice(i, i + width)));
+      assert.ok(parts.some((part) => part.includes("long prose")));
+      parts.push(segments.tail());
+      assert.equal(parts.join(""), text);
+      for (const unit of [fence, table.trimEnd(), inline, command]) assert.ok(parts.some((part) => part.includes(unit)));
+    }
+  }
+});
+
+test("cancel during the first paragraph aborts the translator and stops subsequent work", { timeout: 3000 }, async () => {
+  const started = Promise.withResolvers();
+  const instance = await fixture({ upstream: () => streamResponse(textStream("First.\n\nSecond.")),
+    translate: (_body, init) => new Promise((_resolve, reject) => {
+      started.resolve(init.signal);
+      init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true });
+    }) });
+  const reader = (await instance.request(streamRequest)).body.getReader();
+  await reader.read();
+  const signal = await started.promise;
+  await reader.cancel();
+  assert.equal(signal.aborted, true);
+  assert.equal(instance.calls.upstream[0].signal.aborted, true);
+  assert.equal(instance.calls.translations.length, 1);
+});
+
+test("multi-line JSON and fenced source bypass translation between paragraphs", async () => {
+  const json = JSON.stringify({ nested: [{ label: 'Hidden. Value. "}"' }] }, null, 2);
+  const code = "\x60\x60\x60js\nconsole.log('Hidden. Value.');\n\n\x60\x60\x60";
+  const original = "Here is the result.\n\n" + json + "\n\n" + code + "\n\nHere is the result.";
+  for (const streamMode of ["fast", "balanced"]) {
+    const events = textStream();
+    events.splice(2, 1, ...Array.from(original, (char) => textStream(char)[2]));
+    const instance = await fixture({ config: { streamMode }, upstream: () => streamResponse(events) });
+    const result = readEvents(await (await instance.request(streamRequest)).text());
+    assert.equal(deltas(result).join(""), original.replaceAll("Here is the result.", "这是结果。"));
+    assert.equal(instance.calls.translations.length, 2);
+    assert.ok(!JSON.stringify(instance.calls.translations).includes("Hidden"));
+  }
+});
+
+test("stream limits and strict errors still apply after the first translated paragraph", async () => {
+  for (const limit of [true, false]) {
+    const source = "Here is the result.\n\n";
+    const events = textStream(source);
+    events.splice(3, 0, textStream(limit ? "a".repeat(85) : "Bad translation.")[2]);
+    const instance = await fixture({ config: { maxTextChars: 100, outputFallback: "error" },
+      upstream: () => streamResponse(events) });
+    const result = readEvents(await (await instance.request(streamRequest)).text());
+    assert.deepEqual(deltas(result), ["这是结果。\n\n"]);
+    assert.equal(result.at(-1).error.message, limit ? "BILINGUAL_TEXT_TOO_LARGE" : "BILINGUAL_OUTPUT_TRANSLATION_FAILED");
+  }
+});
 
 test("missing restrictions trigger a targeted retry before forwarding the corrected input", async () => {
   const source = "只分析，先别改代码，等我确认。";

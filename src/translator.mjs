@@ -138,6 +138,9 @@ export function createTranslator(config, getKey, fetcher = fetch, report = () =>
   return async (text, direction, signal, session = "") => {
     signal.throwIfAborted();
     if (text.length > config.maxTextChars) throw new Error("BILINGUAL_TEXT_TOO_LARGE");
+    if (/^\s*[\[{]/.test(text)) {
+      try { JSON.parse(text); return text; } catch { /* Markdown or prose starting with a bracket. */ }
+    }
     const protectedText = protect(text);
     if (!needsTranslation(protectedText.plain, direction)) return text;
     const cacheKey = digest(`${session}:${direction}:${text}`);

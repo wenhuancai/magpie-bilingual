@@ -1,0 +1,122 @@
+import { isCodeLine } from "./text.mjs";
+
+// Consume complete lines once. Only plain prose can be released mid-line;
+// the translator needs intact Markdown and technical spans for masking.
+const STRUCTURED = /[\x60~|\[\]{}<>*_()]|^\s*(?:#{1,6}|[-+>]|\d+[.)]|\$)\s/;
+const ABBREVIATION = /\b(?:[A-Z]|Dr|Mr|Mrs|Ms|Prof|vs|etc|e\.g|i\.e|Fig|No)\.$/i;
+
+function closingMarker(line) {
+  const fence = line.match(/^\s*(\x60{3,}|~{3,})/);
+  if (fence) return new RegExp("^\\s*" + fence[1][0] + "{" + fence[1].length + ",}\\s*$");
+  if (line.includes("-----BEGIN ") && !line.includes("-----END ")) return /-----END [^-]+-----/;
+  const tag = line.match(/<(system-reminder|local-command-stdout|local-command-stderr)>/);
+  if (tag && !line.includes("</" + tag[1] + ">")) return new RegExp("</" + tag[1] + ">");
+}
+
+// JSON strings can contain escaped quotes and braces. Count only delimiters
+// outside strings, and wait for the matching outer delimiter before translating.
+function jsonDepthChange(line) {
+  let depth = 0;
+  let quoted = false;
+  for (let i = 0; i < line.length; i++) {
+    const char = line[i];
+    if (quoted && char === "\\") i++;
+    else if (char === '"') quoted = !quoted;
+    else if (!quoted && (char === "{" || char === "[")) depth++;
+    else if (!quoted && (char === "}" || char === "]")) depth--;
+  }
+  return depth;
+}
+
+function proseBoundary(line, mode, limit) {
+  const prefix = line.slice(0, limit + 1);
+  if (STRUCTURED.test(prefix) || isCodeLine(prefix)) return 0;
+  let sentence = 0;
+  for (const match of prefix.matchAll(/[.!?。！？][”’"']?(?=\s)/g)) {
+    const end = match.index + match[0].length;
+    if (ABBREVIATION.test(line.slice(Math.max(0, end - 8), end))) continue;
+    sentence = end;
+    if (mode === "fast") return end;
+  }
+  if (line.length < limit) return 0;
+  if (sentence) return sentence;
+  return Math.max(0, line.lastIndexOf(" ", limit));
+}
+
+export class StreamSegments {
+  constructor(mode, chunkChars = 2000) {
+    this.mode = mode;
+    this.limit = Math.min(chunkChars, mode === "fast" ? 240 : 480);
+    this.paragraph = "";
+    this.line = "";
+    this.closer = null;
+    this.jsonDepth = 0;
+    this.holdLine = false;
+  }
+
+  *append(text) {
+    let start = 0;
+    while (start < text.length) {
+      const newline = text.indexOf("\n", start);
+      const end = newline < 0 ? text.length : newline + 1;
+      const added = text.slice(start, end);
+      this.line += added;
+      start = end;
+
+      if (this.closer || this.jsonDepth) {
+        if (newline < 0) return;
+        this.paragraph += this.line;
+        if (this.jsonDepth) this.jsonDepth = Math.max(0, this.jsonDepth + jsonDepthChange(this.line));
+        if (!this.jsonDepth && (!this.closer || this.closer.test(this.line.trimEnd()))) {
+          this.closer = null;
+          yield this.paragraph;
+          this.paragraph = "";
+        }
+        this.line = "";
+        continue;
+      }
+
+      if (newline < 0 && (this.holdLine || !/\s/.test(added))) return;
+      const closer = closingMarker(this.line);
+      if (newline >= 0 && !closer && /^\s*[\[{]/.test(this.line)) {
+        this.jsonDepth = Math.max(0, jsonDepthChange(this.line));
+      }
+      if (closer || this.jsonDepth) {
+        if (newline < 0) return;
+        if (this.paragraph) yield this.paragraph;
+        this.holdLine = false;
+        this.closer = closer;
+        this.paragraph = this.line;
+        this.line = "";
+        continue;
+      }
+
+      if (this.paragraph && this.line.length >= this.limit && !this.paragraph.includes("|")) {
+        yield this.paragraph;
+        this.paragraph = "";
+      }
+      if (!this.paragraph && !this.holdLine && (this.mode === "fast" || this.line.length >= this.limit)) {
+        let boundary;
+        while ((boundary = proseBoundary(this.line, this.mode, this.limit)) > 0) {
+          yield this.line.slice(0, boundary);
+          this.line = this.line.slice(boundary);
+        }
+      }
+      if (newline < 0) {
+        this.holdLine = this.line.length >= this.limit && (STRUCTURED.test(this.line) || isCodeLine(this.line));
+        return;
+      }
+      this.holdLine = false;
+      this.paragraph += this.line;
+      const blank = !this.line.trim();
+      const table = this.line.includes("|");
+      this.line = "";
+      if (blank || (!table && (this.mode === "fast" || this.paragraph.length >= this.limit))) {
+        yield this.paragraph;
+        this.paragraph = "";
+      }
+    }
+  }
+
+  tail() { return this.paragraph + this.line; }
+}

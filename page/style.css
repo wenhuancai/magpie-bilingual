@@ -44,6 +44,8 @@ select { padding-right: 8px; }
 .sub-switches { margin-top: 12px; margin-left: 7px; padding-left: 17px; border-left: 2px solid var(--magpie-line, color-mix(in srgb, currentColor 13%, transparent)); transition: opacity .15s ease; }
 .sub-switches[data-disabled="true"] { opacity: .45; }
 .sub-switches[data-disabled="true"] label { cursor: default; }
+.stream-mode { display: grid; gap: 6px; margin: 14px 0 0 26px; font-weight: 500; }
+.stream-mode:has(:disabled) { opacity: .5; }
 .warn-hint { margin: 10px 0 0; color: var(--magpie-accent, inherit); opacity: 1; }
 details { margin-top: 18px; padding-top: 14px; border-top: 1px dashed var(--magpie-line, color-mix(in srgb, currentColor 13%, transparent)); }
 summary { cursor: pointer; font-size: 13px; font-weight: 500; color: var(--magpie-muted, inherit); user-select: none; }

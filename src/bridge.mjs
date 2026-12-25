@@ -14,6 +14,14 @@ const failure = (code, status = 400) => Response.json({
   type: "error", error: { type: "invalid_request_error", message: code },
 }, { status });
 
+// A citation can arrive after the last text delta. Keep the original frames
+// available until block stop for sources that can return citations.
+function expectsCitations(body) {
+  return body.tools?.some?.((tool) => tool.type?.startsWith("web_search") || tool.citations?.enabled)
+    || body.messages.some(({ content }) => Array.isArray(content) && content.some((block) =>
+      block.citations?.enabled || block.citations?.length || block.type === "web_search_tool_result"));
+}
+
 export async function createBridge(options, getKey, { fetcher = fetch, logger = console.warn } = {}) {
   const config = await configuration(options);
   const routes = new Map(Object.entries({ ...config.formerAliases, ...config.targetModels }));
@@ -88,20 +96,22 @@ export async function createBridge(options, getKey, { fetcher = fetch, logger = 
       const outputHeaders = new Headers(response.headers);
       outputHeaders.delete("content-length");
       outputHeaders.delete("content-encoding");
+      const remember = (text, result) => {
+        if (session && result !== text) history.set(`${session}:${digest(result)}`, text);
+      };
       const toChinese = async (text) => {
+        let result;
         try {
-          const result = await translate(text, "zh", signal, session);
-          if (session && result !== text) history.set(`${session}:${digest(result)}`, text);
-          return result;
+          result = await translate(text, "zh", signal, session);
         } catch {
           signal.throwIfAborted();
           if (config.outputFallback === "error") throw new Error("BILINGUAL_OUTPUT_TRANSLATION_FAILED");
           report("translation_fallback");
-          const result = `${text}\n\n[翻译暂不可用，以上为原文。]`;
-          if (session) history.set(`${session}:${digest(result)}`, text);
+          result = `${text}\n\n[翻译暂不可用，以上为原文。]`;
           outputHeaders.set("x-bilingual-translation-fallback", "true");
-          return result;
         }
+        if (!body.stream) remember(text, result);
+        return result;
       };
       if (!response.ok || !config.enable || !config.outputTranslation || path.endsWith("/count_tokens")) {
         streaming = Boolean(response.body);
@@ -114,7 +124,11 @@ export async function createBridge(options, getKey, { fetcher = fetch, logger = 
         }
         streaming = true;
         return new Response(translateStream(response.body, toChinese, signal, config.maxTextChars, report,
-          () => controller.abort(), finish), { status: response.status, headers: outputHeaders });
+          () => controller.abort(), finish, {
+            streamMode: expectsCitations(body) ? "quality" : config.streamMode,
+            chunkChars: config.translator.chunkChars,
+            remember,
+          }), { status: response.status, headers: outputHeaders });
       }
       const rawPayload = JSON.parse(await readLimited(response, config.maxBodyBytes, signal));
       const result = await transformAssistantPayload(rawPayload, toChinese, report);

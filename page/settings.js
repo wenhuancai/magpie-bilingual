@@ -91,5 +91,6 @@ export function makeOptions(current, form) {
     previewInput: form.previewInput ?? false,
     inputTranslation: form.inputTranslation,
     outputTranslation: form.outputTranslation,
+    streamMode: form.streamMode ?? current.streamMode ?? "balanced",
   };
 }

@@ -18,6 +18,11 @@ const BLOCK_RULES = [
 const CALL_EXPRESSION_RULE = /\b(?:[A-Za-z_$][\w$]*\.)*[A-Za-z_$][\w$]*\s*\((?:[^()"'`\n]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)*\)/g;
 const SECRET_ASSIGNMENT_RULE = /\b(?:api[_-]?key|password|secret|token)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi;
 const SHELL_COMMAND_RULE = /(?:^|\n)(?:[ \t]*)(?:\$ |> )?(?:npm|pnpm|yarn|bun|git|curl|wget|ssh|sudo|docker|kubectl|node|python3?|pip3?|cd|ls|cat|rm|mkdir|chmod|export)\s+[^\n]+/g;
+
+// Streaming must not split a command or declaration before protect() sees it.
+const CODE_LINES = [...BLOCK_RULES.slice(2), SHELL_COMMAND_RULE, SECRET_ASSIGNMENT_RULE]
+  .map((rule) => new RegExp(rule.source, rule.ignoreCase ? "i" : ""));
+export const isCodeLine = (line) => CODE_LINES.some((rule) => rule.test(line));
 const JSON_FRAGMENT_RULE = /\{[^{}]*\}|\[[^\[\]\n]*\]/g;
 // Leave the Markdown delimiters visible, even for URLs with parentheses.
 const LINK_DESTINATION = /(?<=\]\()(?:[^()\n]|\([^()\n]*\))+(?=\))/g;

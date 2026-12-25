@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { StreamSegments } from "./stream-segments.mjs";
 
 const encoder = new TextEncoder();
 const frameFor = (event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
@@ -178,7 +179,26 @@ function parseFrame(raw) {
   return { raw, event };
 }
 
-async function* transformSSE(body, translate, signal, maxTextChars, report) {
+function* writeText(block, text) {
+  if (!block.started) {
+    block.started = true;
+    block.raw = [];
+    yield frameFor({ ...block.start, content_block: { ...block.start.content_block, text: "" } });
+  }
+  if (text) {
+    block.output += text;
+    yield frameFor({ type: "content_block_delta", index: block.index, delta: { type: "text_delta", text } });
+  }
+}
+
+async function* streamText(block, text, translate) {
+  if (!block.segments) return;
+  for (const piece of block.segments.append(text)) {
+    yield* writeText(block, await translate(piece));
+  }
+}
+
+async function* transformSSE(body, translate, signal, maxTextChars, report, { streamMode, chunkChars, remember }) {
   let started = false;
   let stopped = false;
   let current;
@@ -214,11 +234,15 @@ async function* transformSSE(body, translate, signal, maxTextChars, report) {
         text: event.content_block.text ?? "",
         raw: [raw],
         bytes: raw.length,
+        output: "",
         passthrough: Boolean(event.content_block.citations?.length),
       };
       if (type !== "text") yield raw;
       else if (typeof current.text !== "string" || current.text.length > maxTextChars) {
         throw new Error("BILINGUAL_TEXT_TOO_LARGE");
+      } else if (streamMode !== "quality" && event.content_block.citations == null) {
+        current.segments = new StreamSegments(streamMode, chunkChars);
+        yield* streamText(current, current.text, translate);
       }
       continue;
     }
@@ -247,7 +271,21 @@ async function* transformSSE(body, translate, signal, maxTextChars, report) {
         if (current.text.length > maxTextChars || current.bytes > maxTextChars * 64) {
           throw new Error("BILINGUAL_TEXT_TOO_LARGE");
         }
-        current.raw.push(raw);
+        if (!current.started) current.raw.push(raw);
+        if (current.passthrough) {
+          // An unannounced citation may arrive after a prefix is already visible.
+          // Flush the uncommitted source once, then preserve every remaining event.
+          if (current.started) {
+            if (current.segments) {
+              yield* writeText(current, current.segments.tail());
+              current.segments = null;
+            }
+            if (event.delta.type === "text_delta") current.output += event.delta.text;
+            yield raw;
+          }
+        } else {
+          yield* streamText(current, event.delta.text, translate);
+        }
       }
       continue;
     }
@@ -259,16 +297,10 @@ async function* transformSSE(body, translate, signal, maxTextChars, report) {
           report("citations_passthrough");
           yield* current.raw;
         } else {
-          const translated = await translate(current.text);
-          yield frameFor({ ...current.start, content_block: { ...current.start.content_block, text: "" } });
-          if (translated) {
-            yield frameFor({
-              type: "content_block_delta",
-              index: current.index,
-              delta: { type: "text_delta", text: translated },
-            });
-          }
+          const tail = current.segments?.tail() ?? current.text;
+          yield* writeText(current, tail ? await translate(tail) : "");
         }
+        if (current.started) remember?.(current.text, current.output);
       }
       current = undefined;
       yield raw;
@@ -294,8 +326,8 @@ async function* transformSSE(body, translate, signal, maxTextChars, report) {
   if (!stopped) throw new Error("BILINGUAL_SSE_TRUNCATED");
 }
 
-export function translateStream(body, translate, signal, maxTextChars, report, cancel, finish) {
-  const iterator = transformSSE(body, translate, signal, maxTextChars, report);
+export function translateStream(body, translate, signal, maxTextChars, report, cancel, finish, options = { streamMode: "quality" }) {
+  const iterator = transformSSE(body, translate, signal, maxTextChars, report, options);
   let cancelled = false;
   return new ReadableStream({
     async pull(controller) {

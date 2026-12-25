@@ -2,6 +2,7 @@
   "enable": true,
   "inputTranslation": true,
   "outputTranslation": true,
+  "streamMode": "balanced",
   "translateSystem": false,
   "targetModels": {
     "coding": "codex/REPLACE_WITH_ENABLED_MODEL_ID"

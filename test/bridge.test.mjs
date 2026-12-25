@@ -503,6 +503,109 @@ test("DeepSeek Flash translates Markdown prose and skips chunks without source-l
   assert.equal(splitText(first + "继续".repeat(32), 100)[0], first);
 });
 
+const translationResponse = (content) => Response.json({ choices: [{ message: { content } }] });
+
+test("missing restrictions trigger a targeted retry before forwarding the corrected input", async () => {
+  const source = "只分析，先别改代码，等我确认。";
+  const corrected = "Analyze only. Do not edit code yet. Wait for my confirmation.";
+  const instance = await fixture({
+    config: { outputTranslation: false, translator: { ...options.translator, retries: 1 } },
+    translate: ({ messages }) => translationResponse(messages[0].content.includes("Retry:") ? corrected : "Analyze and edit."),
+  });
+  const response = await instance.request({ messages: [{ role: "user", content: source }] });
+  assert.equal(response.status, 200);
+  assert.equal(instance.calls.translations.length, 2);
+  const retry = instance.calls.translations[1].messages;
+  assert.equal(retry[1].content, source);
+  assert.match(retry[0].content, /Retry: .*approval/);
+  assert.doesNotMatch(retry[0].content, /Analyze and edit/);
+  assert.equal(instance.calls.upstream.length, 1);
+  assert.equal(instance.calls.upstream[0].body.messages[0].content, corrected);
+});
+
+test("omitted restrictions and damaged Markdown stop an input before the target", async () => {
+  for (const [source, result, error] of [
+    ["先别修改文件。", "Edit the file.", "CONSTRAINT"],
+    ["等我确认后再提交。", "Commit now.", "CONSTRAINT"],
+    ["只分析问题。", "Analyze and fix it.", "CONSTRAINT"],
+    ["## 步骤\n- 分析\n- 验证", "## Steps\n- Analyze", "MARKDOWN"],
+    ["# 标题", "## Title", "MARKDOWN"],
+    ["| 名称 | 状态 |\n|---|---|", "| Name |\n|---|---|", "MARKDOWN"],
+    ["请检查", "Check 123", "NUMBER"],
+  ]) {
+    const instance = await fixture({ translate: () => translationResponse(result) });
+    const response = await instance.request({ messages: [{ role: "user", content: source }] });
+    assert.equal((await response.json()).error.message, "BILINGUAL_" + error + "_MISMATCH");
+    assert.equal(instance.calls.upstream.length, 0);
+  }
+});
+
+test("numeric units are opaque and swapped limits fail even when all placeholders survive", async () => {
+  const instance = await fixture({ translate: ({ messages }) => {
+    const source = messages[1].content;
+    assert.doesNotMatch(source, /500ms|1\.5s/);
+    const [first, second] = source.match(/__BP_[a-f0-9]+_\d+__/g);
+    return translationResponse("Change the timeout from " + second + " to " + first);
+  } });
+  const response = await instance.request({ messages: [{ role: "user", content: "超时从 500ms 调整到 1.5s" }] });
+  assert.equal((await response.json()).error.message, "BILINGUAL_NUMBER_MISMATCH");
+  assert.equal(instance.calls.upstream.length, 0);
+});
+
+test("English modal words are translated, Markdown destinations stay private and a lost prohibition falls back", async () => {
+  const url = "https://example.org/docs(v2)?lang=en#build";
+  const original = "You **MUST NOT** deploy. See [instructions](" + url + ").";
+  for (const verb of ["禁止", "可以"]) {
+    const instance = await fixture({
+      upstream: () => Response.json(message([{ type: "text", text: original }])),
+      translate: ({ messages }) => {
+        assert.match(messages[1].content, /MUST NOT/);
+        assert.ok(!messages[1].content.includes("example.org"));
+        const link = messages[1].content.match(/\[instructions\]\((__BP_\w+__)\)/)[1];
+        return translationResponse("你**" + verb + "**部署。参见[说明](" + link + ")。");
+      },
+    });
+    const response = await instance.request({ messages: [{ role: "user", content: "Hello" }] });
+    const result = (await response.json()).content[0].text;
+    if (verb === "禁止") assert.equal(result, "你**禁止**部署。参见[说明](" + url + ")。");
+    else assert.ok(result.startsWith(original + "\n\n[翻译暂不可用"));
+  }
+});
+
+test("only applicable glossary choices are reused within a session and no previous prose is sent", async () => {
+  for (const cacheEntries of [0, 5]) {
+    const prompts = [];
+    const config = await configuration({ ...options, cacheEntries });
+    const translate = createTranslator(config, async () => "fixture", async (_url, init) => {
+      const { messages } = JSON.parse(init.body);
+      prompts.push(messages[0].content);
+      assert.equal(messages.length, 2);
+      return translationResponse(prompts.length === 1 ? "Inspect the provider." : "检查提供商。");
+    });
+    const signal = AbortSignal.timeout(1000);
+    await translate("检查提供商，内部备注。", "en", signal, "alpha");
+    await translate("Inspect the provider.", "zh", signal, "alpha");
+    await translate("Inspect the provider.", "zh", signal, "beta");
+    assert.match(prompts[0], /提供商 → provider/);
+    assert.match(prompts[1], cacheEntries ? /provider → 提供商/ : /provider → 供应商/);
+    assert.match(prompts[2], /provider → 供应商/);
+    assert.doesNotMatch(prompts.join(" "), /内部备注|gateway →/);
+  }
+});
+
+test("streaming replies fall back when an unperformed action becomes a success", async () => {
+  const original = "I have not run the tests yet.";
+  const instance = await fixture({
+    upstream: () => streamResponse(textStream(original)),
+    translate: () => translationResponse("我运行了测试。"),
+  });
+  const response = await instance.request({ stream: true, messages: [{ role: "user", content: "Hello" }] });
+  const text = await response.text();
+  assert.ok(text.includes(original));
+  assert.match(text, /翻译暂不可用/);
+  assert.match(text, /message_stop/);
+});
+
 test("legacy client IDs only route to selected targets and are never listed twice", async () => {
   const config = { targetModels: { test: target }, formerAliases: { coding: target, retired: "other/old" } };
   const hooks = await Plugin({}, config);

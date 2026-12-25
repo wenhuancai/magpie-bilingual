@@ -62,6 +62,10 @@ magpie plugin add /absolute/path/to/magpie-bilingual
 
 ## 翻译边界与安全保护
 
+插件借鉴 DeepSeek Harness 的 [dsh-translate-docs](https://github.com/deepseek-ai/deepseek-harness/blob/master/.agents/skills/dsh-translate-docs/SKILL.md) 和[技术翻译提示词](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/i18n/translation-prompt.md)，直接调用配置的翻译模型，无需安装 DSH。中译英强调操作范围、禁止事项和确认条件，英译中区分计划、已完成的工作和未验证的结果。
+
+每个需要翻译且未命中缓存的文本分块通常请求一次，提示词只带当前命中的编程术语和该方向的短例句。插件在本地检查占位符、数字顺序、常见 Markdown 标题、列表、表格及链接，并用关键词检查“先别改”“只分析”“等我确认”等限制。规则只能识别部分漏译，不能保证语义完全一致。校验失败时会按错误类型提示模型重译，沿用现有重试次数和失败策略。
+
 | 内容类型 | 处理方式 | 说明 |
 | --- | --- | --- |
 | 用户中文自然语言 | 译为英文 | 翻译失败、超时或残留未翻译中文时会**中止请求**，绝不把未译原文发给工作模型 |
@@ -70,7 +74,8 @@ magpie plugin add /absolute/path/to/magpie-bilingual
 | 图片、工具调用、`thinking`、引用（citations） | 原样透传 | 不经过翻译服务，保持原始结构、签名与 `usage` |
 | `system` 提示词 | 默认保留原文 | 避免破坏系统指令；如有需要可通过 `translateSystem: true` 开启 |
 
-其他机制说明：
+同一会话内，插件从成功译文中记住内置术语表里的用词。例如你把 provider 称为“提供商”，后续英译中会优先沿用这个称呼。术语提示只包含匹配的词对，和历史译文缓存共用相同的有效期及容量配置。
+
 - **多轮会话缓存**：请求带 `X-Magpie-Session` 或 `metadata.user_id` 时，会在内存中按会话缓存历史译文映射以保持多轮连贯；缓存不落盘，重启插件后清空。
 - **临时关闭翻译**：在设置页取消勾选「启用双语翻译」即可暂停翻译，请求会直接透传给所选工作模型。若要彻底停用，请先在客户端切回原生模型，再在 MAGPIE 中禁用或卸载插件。
 - **隐私与出站控制**：翻译请求仅允许 HTTPS，且受 `translator.trustedOrigins` 白名单限制（禁止 HTTP 与重定向）；常见密钥格式会自动脱敏，但请勿将真实密钥写入插件 Options 或示例中。

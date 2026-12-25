@@ -19,7 +19,10 @@ const CALL_EXPRESSION_RULE = /\b(?:[A-Za-z_$][\w$]*\.)*[A-Za-z_$][\w$]*\s*\((?:[
 const SECRET_ASSIGNMENT_RULE = /\b(?:api[_-]?key|password|secret|token)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi;
 const SHELL_COMMAND_RULE = /(?:^|\n)(?:[ \t]*)(?:\$ |> )?(?:npm|pnpm|yarn|bun|git|curl|wget|ssh|sudo|docker|kubectl|node|python3?|pip3?|cd|ls|cat|rm|mkdir|chmod|export)\s+[^\n]+/g;
 const JSON_FRAGMENT_RULE = /\{[^{}]*\}|\[[^\[\]\n]*\]/g;
-const INLINE_TOKEN_RULE = /https?:\/\/[^\s<>"'`，。；！？）]+|(?:\/|~\/|[A-Za-z]:\\)[\w./\\@~+\-\p{Script=Han}]+|[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}|(?:sk|ghp|gho|github_pat)-?[A-Za-z0-9_-]{16,}|Bearer\s+[A-Za-z0-9._~-]+|\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b|\$\{[^}]+\}|\$[A-Za-z_]\w*|<[A-Za-z][^>\n]*>|\b[A-Za-z]\w*(?:[._/-][\w.-]+)+\b|\b[a-z]+[A-Z]\w*\b|\b[A-Z][A-Z0-9_]+\b|\b\d+(?:\.\d+)*\b/gu;
+// Leave the Markdown delimiters visible, even for URLs with parentheses.
+const LINK_DESTINATION = /(?<=\]\()(?:[^()\n]|\([^()\n]*\))+(?=\))/g;
+const MODAL_WORD = /^(?:MUST|NOT|SHOULD|SHALL|MAY|NEVER|ONLY|DO|REQUIRED|OPTIONAL)$/;
+const INLINE_TOKEN_RULE = /https?:\/\/[^\s<>"'`，。；！？）]+|(?:\/|~\/|[A-Za-z]:\\)[\w./\\@~+\-\p{Script=Han}]+|[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}|(?:sk|ghp|gho|github_pat)-?[A-Za-z0-9_-]{16,}|Bearer\s+[A-Za-z0-9._~-]+|\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b|\$\{[^}]+\}|\$[A-Za-z_]\w*|<[A-Za-z][^>\n]*>|\b[A-Za-z]\w*(?:[._/-][\w.-]+)+\b|\b[a-z]+[A-Z]\w*\b|\b[A-Z][A-Z0-9_]+\b|(?<!\w)[-+]?\d+(?:\.\d+)*(?:%|‰|°[CF]|[a-zA-Z]+\b)?/gu;
 
 export function protect(text) {
   const prefix = `__BP_${randomBytes(8).toString("hex")}_`;
@@ -30,6 +33,7 @@ export function protect(text) {
 
   let masked = text;
   for (const rule of BLOCK_RULES) masked = masked.replace(rule, store);
+  masked = masked.replace(LINK_DESTINATION, store);
 
   let previous;
   do {
@@ -49,13 +53,17 @@ export function protect(text) {
     masked = masked.replace(JSON_FRAGMENT_RULE, (value) => (value.includes(prefix) ? store(value) : value));
   } while (previous !== masked);
 
-  masked = masked.replace(INLINE_TOKEN_RULE, (value) => (value.startsWith(prefix) ? value : store(value)));
+  masked = masked.replace(INLINE_TOKEN_RULE, (value) => {
+    if (value.startsWith(prefix) || MODAL_WORD.test(value)) return value;
+    return store(value);
+  });
 
   const exactTokenPattern = new RegExp(`${prefix}\\d+__`, "g");
   const expectedTokens = [...masked.matchAll(exactTokenPattern)].map((match) => match[0]);
 
   return {
     masked,
+    numericTokens: new Set(expectedTokens.filter((token) => /^[-+]?\d/.test(expand(token)))),
     plain: masked.replace(exactTokenPattern, ""),
     restore(translated) {
       if (typeof translated !== "string" || !translated.trim()) throw new Error("BILINGUAL_EMPTY_TRANSLATION");

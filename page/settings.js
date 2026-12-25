@@ -82,8 +82,10 @@ export function makeOptions(current, form) {
   const selected = new Set(Object.values(targetModels));
   const formerAliases = Object.fromEntries(Object.entries(current.formerAliases ?? {})
     .filter(([alias, target]) => selected.has(target) && !Object.hasOwn(targetModels, alias)));
+  const options = { ...current };
+  delete options.streamMode;
   return {
-    ...current,
+    ...options,
     ...(current.formerAliases && { formerAliases }),
     targetModels,
     translator,
@@ -92,6 +94,5 @@ export function makeOptions(current, form) {
     persistentCache: form.persistentCache ?? current.persistentCache ?? false,
     inputTranslation: form.inputTranslation,
     outputTranslation: form.outputTranslation,
-    streamMode: form.streamMode ?? current.streamMode ?? "balanced",
   };
 }

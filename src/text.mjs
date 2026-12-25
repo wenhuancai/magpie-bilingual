@@ -3,12 +3,28 @@ import { randomBytes, createHash } from "node:crypto";
 export const hasChinese = (text) => /\p{Script=Han}/u.test(text);
 export const digest = (text) => createHash("sha256").update(text).digest("hex");
 
+// Codex can prepend several context records to one user text block. Exclude
+// that prefix from the translation cache key even if its cwd or date changes.
+const CODEX_CONTEXT = /# AGENTS\.md instructions for [^\r\n]+\r?\n\s*<INSTRUCTIONS>[\s\S]*?<\/INSTRUCTIONS>|<environment_context>[\s\S]*?<\/environment_context>|<turn_aborted>[\s\S]*?<\/turn_aborted>/g;
+const CONTEXT_PREFIX = new RegExp("\\s*(?:" + CODEX_CONTEXT.source + ")(?:[ \\t]*\\r?\\n)*", "y");
+
+export function inputSource(text) {
+  if (!/^\s*(?:# AGENTS\.md|<)/.test(text)) return text;
+  let start = 0;
+  CONTEXT_PREFIX.lastIndex = 0;
+  while (CONTEXT_PREFIX.test(text)) start = CONTEXT_PREFIX.lastIndex;
+  return text.slice(start);
+}
+
 // Sequential protection rules ordered from largest structural blocks to inline technical tokens.
 const BLOCK_RULES = [
+  // A context record embedded in prose or a code fence stays in place.
+  CODEX_CONTEXT,
   // PEM keys and system/command XML tags
   /-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----|<(system-reminder|local-command-stdout|local-command-stderr)>[\s\S]*?<\/\1>/g,
-  // Fenced code blocks and inline backtick code
-  /(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n\1[ \t]*(?=\n|$)|$)|`+[^`\n]+`+/g,
+  // Protect pasted fences even when the opener follows prose. A closer may
+  // be indented, longer than the opener or on the very next line.
+  /(\x60{3,})(?!\x60)[^\x60\n]*\n[\s\S]*?(?:^[ \t]*\1\x60*[ \t]*(?=\r?$)|(?![\s\S]))|(~{3,})(?!~)[^\n]*\n[\s\S]*?(?:^[ \t]*\2~*[ \t]*(?=\r?$)|(?![\s\S]))|\x60+[^\x60\n]+\x60+/gm,
   // Declarations and assignments
   /(?:^|\n)[ \t]*(?:(?:const|let|var|import|function|class|def|from|return|throw)\s+[^\n]+|[A-Za-z_]\w*\s*=\s*[^\n]+)/g,
   // Indented code lines, control-flow headers, comments, and call lines
@@ -20,14 +36,14 @@ const SECRET_ASSIGNMENT_RULE = /\b(?:api[_-]?key|password|secret|token)\s*[:=]\s
 const SHELL_COMMAND_RULE = /(?:^|\n)(?:[ \t]*)(?:\$ |> )?(?:npm|pnpm|yarn|bun|git|curl|wget|ssh|sudo|docker|kubectl|node|python3?|pip3?|cd|ls|cat|rm|mkdir|chmod|export)\s+[^\n]+/g;
 
 // Streaming must not split a command or declaration before protect() sees it.
-const CODE_LINES = [...BLOCK_RULES.slice(2), SHELL_COMMAND_RULE, SECRET_ASSIGNMENT_RULE]
+const CODE_LINES = [...BLOCK_RULES.slice(3), SHELL_COMMAND_RULE, SECRET_ASSIGNMENT_RULE]
   .map((rule) => new RegExp(rule.source, rule.ignoreCase ? "i" : ""));
 export const isCodeLine = (line) => CODE_LINES.some((rule) => rule.test(line));
 const JSON_FRAGMENT_RULE = /\{[^{}]*\}|\[[^\[\]\n]*\]/g;
 // Leave the Markdown delimiters visible, even for URLs with parentheses.
 const LINK_DESTINATION = /(?<=\]\()(?:[^()\n]|\([^()\n]*\))+(?=\))/g;
 const MODAL_WORD = /^(?:MUST|NOT|SHOULD|SHALL|MAY|NEVER|ONLY|DO|REQUIRED|OPTIONAL)$/;
-const INLINE_TOKEN_RULE = /https?:\/\/[^\s<>"'`，。；！？）]+|(?:\/|~\/|[A-Za-z]:\\)[\w./\\@~+\-\p{Script=Han}]+|[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}|(?:sk|ghp|gho|github_pat)-?[A-Za-z0-9_-]{16,}|Bearer\s+[A-Za-z0-9._~-]+|\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b|\$\{[^}]+\}|\$[A-Za-z_]\w*|<[A-Za-z][^>\n]*>|\b[A-Za-z]\w*(?:[._/-][\w.-]+)+\b|\b[a-z]+[A-Z]\w*\b|\b[A-Z][A-Z0-9_]+\b|(?<!\w)[-+]?\d+(?:\.\d+)*(?:%|‰|°[CF]|[a-zA-Z]+\b)?/gu;
+const INLINE_TOKEN_RULE = /https?:\/\/[^\s<>"'`，。；！？）]+|(?:\/|~\/|[A-Za-z]:\\)[\w./\\@~+\-\p{Script=Han}]+|[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}|(?:sk|ghp|gho|github_pat)-?[A-Za-z0-9_-]{16,}|Bearer\s+[A-Za-z0-9._~-]+|\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b|\$\{[^}]+\}|\$[A-Za-z_]\w*|<\/?[A-Za-z][^>\n]*>|\b[A-Za-z]\w*(?:[._/-][\w.-]+)+\b|\b[a-z]+[A-Z]\w*\b|\b[A-Z][A-Z0-9_]+\b|(?<!\w)[-+]?\d+(?:\.\d+)*(?:%|‰|°[CF]|[a-zA-Z]+\b)?/gu;
 
 export function protect(text) {
   const prefix = `__BP_${randomBytes(8).toString("hex")}_`;
@@ -49,7 +65,9 @@ export function protect(text) {
   masked = masked
     .replace(SECRET_ASSIGNMENT_RULE, store)
     .replace(SHELL_COMMAND_RULE, store)
-    .replace(JSON_FRAGMENT_RULE, (value) => {
+    .replace(JSON_FRAGMENT_RULE, (value, index, input) => {
+      // An unchecked Markdown task is also a syntactically valid JSON array.
+      if (value === "[ ]" && /(?:^|\n)[ \t]*(?:[-+*]|\d+[.)])[ \t]+$/.test(input.slice(Math.max(0, index - 80), index))) return value;
       try { JSON.parse(value); return store(value); } catch { return value; }
     });
 
@@ -68,7 +86,9 @@ export function protect(text) {
 
   return {
     masked,
+    expand,
     tokenValues: expectedTokens.map(expand),
+    fenceTokens: new Set(expectedTokens.filter((token) => /^[ \t]*(?:\x60{3,}|~{3,})[^\n]*\n/.test(expand(token)))),
     numericTokens: new Set(expectedTokens.filter((token) => /^[-+]?\d/.test(expand(token)))),
     plain: masked.replace(exactTokenPattern, ""),
     restore(translated) {

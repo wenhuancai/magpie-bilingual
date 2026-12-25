@@ -6,10 +6,14 @@ const STRUCTURED = /[\x60~|\[\]{}<>*_()]|^\s*(?:#{1,6}|[-+>]|\d+[.)]|\$)\s/;
 const ABBREVIATION = /\b(?:[A-Z]|Dr|Mr|Mrs|Ms|Prof|vs|etc|e\.g|i\.e|Fig|No)\.$/i;
 
 function closingMarker(line) {
-  const fence = line.match(/^\s*(\x60{3,}|~{3,})/);
-  if (fence) return new RegExp("^\\s*" + fence[1][0] + "{" + fence[1].length + ",}\\s*$");
+  const fence = line.match(/(\x60{3,})(?!\x60)[^\x60\n]*\r?\n?$|(~{3,})/);
+  if (fence) {
+    const marker = fence[1] ?? fence[2];
+    return new RegExp("^[ \\t]*" + marker[0] + "{" + marker.length + ",}\\s*$");
+  }
   if (line.includes("-----BEGIN ") && !line.includes("-----END ")) return /-----END [^-]+-----/;
-  const tag = line.match(/<(system-reminder|local-command-stdout|local-command-stderr)>/);
+  if (line.startsWith("# AGENTS.md instructions for ")) return /<\/INSTRUCTIONS>/;
+  const tag = line.match(/<(environment_context|turn_aborted|system-reminder|local-command-stdout|local-command-stderr)>/);
   if (tag && !line.includes("</" + tag[1] + ">")) return new RegExp("</" + tag[1] + ">");
 }
 
@@ -28,7 +32,7 @@ function jsonDepthChange(line) {
   return depth;
 }
 
-function proseBoundary(line, mode, limit) {
+function proseBoundary(line, limit) {
   const prefix = line.slice(0, limit + 1);
   if (STRUCTURED.test(prefix) || isCodeLine(prefix)) return 0;
   let sentence = 0;
@@ -36,7 +40,6 @@ function proseBoundary(line, mode, limit) {
     const end = match.index + match[0].length;
     if (ABBREVIATION.test(line.slice(Math.max(0, end - 8), end))) continue;
     sentence = end;
-    if (mode === "fast") return end;
   }
   if (line.length < limit) return 0;
   if (sentence) return sentence;
@@ -44,9 +47,8 @@ function proseBoundary(line, mode, limit) {
 }
 
 export class StreamSegments {
-  constructor(mode, chunkChars = 2000) {
-    this.mode = mode;
-    this.limit = Math.min(chunkChars, mode === "fast" ? 240 : 480);
+  constructor(chunkChars = 2000) {
+    this.limit = chunkChars;
     this.paragraph = "";
     this.line = "";
     this.closer = null;
@@ -96,8 +98,8 @@ export class StreamSegments {
         this.paragraph = "";
       }
       if (!this.paragraph && !this.holdLine) {
-        while (this.mode === "fast" || this.line.length >= this.limit) {
-          const boundary = proseBoundary(this.line, this.mode, this.limit);
+        while (this.line.length >= this.limit) {
+          const boundary = proseBoundary(this.line, this.limit);
           if (!boundary) break;
           yield this.line.slice(0, boundary);
           this.line = this.line.slice(boundary);
@@ -112,7 +114,7 @@ export class StreamSegments {
       const blank = !this.line.trim();
       const table = this.line.includes("|");
       this.line = "";
-      if (blank || (!table && (this.mode === "fast" || this.paragraph.length >= this.limit))) {
+      if (blank || (!table && this.paragraph.length >= this.limit)) {
         yield this.paragraph;
         this.paragraph = "";
       }

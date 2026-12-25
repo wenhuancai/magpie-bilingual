@@ -1,6 +1,6 @@
 # 配置参考
 
-[返回首页](../README.md) · [安装与模型选择](setup.md) · [翻译模式与隐私](translation.md)
+[返回首页](../README.md) · [安装与模型选择](setup.md) · [翻译与隐私](translation.md)
 
 日常使用可在 **插件 → 双语桥接** 中完成设置。要调整缓存、并发、重试或失败处理方式，请编辑插件 Options。翻译密钥由 Magpie 的供应商登录功能管理。
 
@@ -13,7 +13,6 @@
   "targetModels": {
     "coding": "codex/REPLACE_WITH_ENABLED_MODEL_ID"
   },
-  "streamMode": "balanced",
   "translator": {
     "baseURL": "https://api.deepseek.com",
     "model": "deepseek-flash"
@@ -37,7 +36,6 @@ magpie provider models bilingual all
 | `enable` | `true` | 翻译总开关 |
 | `inputTranslation` / `outputTranslation` | `true` | 分别控制输入译英、输出译中 |
 | `translateSystem` | `false` | 是否翻译 `system` 提示词 |
-| `streamMode` | `"balanced"` | `"fast"` 按句翻译。`"balanced"` 按段翻译，识别到权限、条件或多重否定等内容时额外审校一次。`"quality"` 对输入和回复逐块初译、审校，每块通常请求两次 |
 | `previewInput` | `false` | 调试预览模式：仅回显处理后的请求文本，不调用工作模型 |
 | `targetModels` | `{}` | 虚拟别名到原生 `provider/model` 的映射 |
 | `formerAliases` | `{}` | 旧客户端 ID 到原生模型的映射，仅在该目标仍被选中时接受旧 ID，列表中只发布当前 ID |
@@ -55,8 +53,8 @@ magpie provider models bilingual all
 | `translator.baseURL` | `https://api.deepseek.com` | OpenAI-compatible 翻译接口地址 |
 | `translator.model` | 设置页预填 `deepseek-flash` | 翻译模型名称 |
 | `translator.trustedOrigins` | `["https://api.deepseek.com"]` | 允许出站的 HTTPS origin 白名单 |
-| `translator.timeoutMs` | `15000` | 单次翻译调用时限 |
-| `translator.retries` | `1` | 每个阶段的额外重试次数，上限 `3`。鉴权或参数错误会直接返回 |
+| `translator.timeoutMs` | `60000` | 单次翻译调用时限 |
+| `translator.retries` | `1` | 每个待译分块的额外重试次数，上限 `3`。格式与语义校验失败时携带纠错提示，HTTP 429 和 5xx 可重试 |
 | `translator.concurrency` | `3` | 翻译请求的并发上限（1–16）。流式回复按原顺序输出，设为 1 可逐段串行翻译 |
 | `translator.chunkChars` | `2000` | 长文本切块大小（自动避开占位符边界） |
 | `translator.temperature` | `0` | 翻译采样温度 |

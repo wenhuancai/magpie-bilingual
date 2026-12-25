@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { translationInput, translationResponse } from "./fixtures/translation.mjs";
 import { configuration } from "../src/config.mjs";
 import { createTranslator } from "../src/translator.mjs";
 
@@ -7,6 +8,17 @@ import { createTranslator } from "../src/translator.mjs";
 // Exercise the production transport and final validator with synthetic completions.
 const examples = {
   en: [
+    ["提交吧", "Commit the changes.", "Proceed."],
+    ["推送吧", "Please push.", "Please commit and push."],
+    ["好的，提交代码吧", "Okay, commit the code.", "Okay, commit the code and push."],
+    ["构建成功，测试失败。", "The build succeeded, tests failed.", "The build failed, tests passed."],
+    ["好的，继续。", "Okay, continue.", "Go ahead and push."],
+    ["继续", "Continue", "I approve."],
+    ["我会提交。", "I will commit.", "I committed."],
+    ["我已经推送了。", "I pushed.", "I will push."],
+    ["并非所有测试都失败了。", "Some tests did not fail.", "Some tests failed."],
+    ["没必要提交。", "There is no need to commit.", "You must commit."],
+    ["并非所有测试都失败了。", "Some tests passed.", "Some tests failed."],
     ["不是让你修改。", "I am not asking you to edit.", "Please edit."],
     ["不是不允许提交。", "You are allowed to commit.", "You cannot commit."],
     ["不能不重启。", "You have to restart.", "You don't have to restart."],
@@ -35,6 +47,14 @@ const examples = {
     ["测试通过后才可部署。", "Deploy only after tests pass.", "Deploy before tests pass."],
   ],
   zh: [
+    ["The build failed.", "构建失败。", "构建成功。"],
+    ["All tests passed.", "所有测试都通过了。", "所有测试都失败了。"],
+    ["Go ahead.", "继续吧。", "可以部署了。"],
+    ["I'll run the tests.", "我会运行测试。", "我已运行测试。"],
+    ["I committed but did not push.", "我已提交，但没有推送。", "我会提交，但没有推送。"],
+    ["I will commit and push.", "我会提交并推送。", "我已提交并推送。"],
+    ["Not all tests failed.", "部分测试没有失败。", "部分测试失败了。"],
+    ["Not all tests passed.", "部分测试没有通过。", "部分测试通过了。"],
     ["I am not asking you to commit.", "我没有要求你提交。", "我要求你提交。"],
     ["You cannot not deploy.", "你不得不部署。", "你不能部署。"],
     ["No restart is required.", "无须重启。", "请重启。"],
@@ -62,26 +82,18 @@ const examples = {
   ],
 };
 
-const config = await configuration({ gateway: "http://127.0.0.1:3425", streamMode: "quality",
+const config = await configuration({ gateway: "http://127.0.0.1:3425",
   translator: { model: "deepseek-flash", retries: 0 } });
-
-function completion(content) {
-  return Response.json({ choices: [{ finish_reason: "stop", message: { content } }] });
-}
-
-const balanced = { ...config, streamMode: "balanced" };
 
 for (const [direction, rows] of Object.entries(examples)) {
   for (const [source, good, bad] of rows) {
-    test(direction + " balanced reviews and retains meaning: " + source, async () => {
+    test(direction + " DSH reviews and retains meaning: " + source, async () => {
       let accept = false;
-      const translate = createTranslator(balanced, async () => "synthetic", async (_url, init) => {
+      const translate = createTranslator(config, async () => "synthetic", async (_url, init) => {
         const { messages } = JSON.parse(init.body);
-        const input = JSON.parse(messages[1].content);
+        const input = translationInput(messages);
         assert.equal(input.source, source);
-        if (!input.draft) return completion(bad);
-        assert.equal(input.draft, bad);
-        return completion(JSON.stringify(accept ? { review: "Corrected scope", final: good } : { review: "OK", final: bad }));
+        return accept ? translationResponse(good, bad, "Corrected scope") : translationResponse(bad);
       });
       const run = () => translate(source, direction, AbortSignal.timeout(2000), "session");
       await assert.rejects(run(), /BILINGUAL_CONSTRAINT_MISMATCH/);
@@ -96,17 +108,16 @@ test("adjacent context stays within masked text and never becomes part of the tr
   const settings = { ...config, translator: { ...config.translator, chunkChars: 100 } };
   const translate = createTranslator(settings, async () => "fixture", async (_url, init) => {
     const { messages } = JSON.parse(init.body);
-    const input = JSON.parse(messages[1].content);
+    const input = translationInput(messages);
     calls.push(input);
-    if (input.draft) return completion(JSON.stringify({ review: "OK", final: input.draft }));
-    return completion(input.source.replaceAll("说明", "Details").replace("继续", "Continue").trim());
+    return translationResponse(input.source.replaceAll("说明", "Details").replace("继续", "Continue").trim());
   });
   const first = "说明".repeat(36) + " " + "\x60secretCode\x60";
   const output = await translate(first + "\n继续", "en", AbortSignal.timeout(1000));
   assert.equal(output, first.replaceAll("说明", "Details") + "\nContinue");
-  assert.equal(calls.length, 4);
+  assert.equal(calls.length, 2);
   assert.equal(calls[0].after, "继续");
-  assert.match(calls[2].before, /说明.*\[…\]/);
+  assert.match(calls[1].before, /说明.*\[…\]/);
   assert.doesNotMatch(JSON.stringify(calls), /secretCode/);
 });
 
@@ -115,10 +126,7 @@ test("the preview example keeps separate scopes for editing and approval to comm
   const good = "Only analyze. Do not edit the code yet. Wait for my confirmation before committing.";
   const bad = "Only analyze. Do not edit until I confirm. Commit now.";
   let final = bad;
-  const translate = createTranslator(config, async () => "fixture", async (_url, init) => {
-    const input = JSON.parse(JSON.parse(init.body).messages[1].content);
-    return completion(input.draft ? JSON.stringify({ review: "Checked", final }) : bad);
-  });
+  const translate = createTranslator(config, async () => "fixture", async () => translationResponse(final, bad, "Checked"));
   const run = () => translate(source, "en", AbortSignal.timeout(2000));
   await assert.rejects(run(), /BILINGUAL_CONSTRAINT_MISMATCH/);
   final = good;
@@ -134,10 +142,7 @@ test("denying a previous instruction does not grant permission", async () => {
     ["You must commit.", false],
     ["I am telling you not to commit.", false],
   ]) {
-    const translate = createTranslator(balanced, async () => "fixture", async (_url, init) => {
-      const { draft } = JSON.parse(JSON.parse(init.body).messages[1].content);
-      return completion(draft ? JSON.stringify({ review: "OK", final: draft }) : result);
-    });
+    const translate = createTranslator(config, async () => "fixture", async () => translationResponse(result));
     const output = translate(source, "en", AbortSignal.timeout(2000));
     if (valid) assert.equal(await output, result);
     else await assert.rejects(output, /BILINGUAL_CONSTRAINT_MISMATCH/);
@@ -148,9 +153,43 @@ test("denying a previous instruction does not grant permission", async () => {
 test("possibility is not an explicit authorization", async () => {
   const translate = createTranslator(config, async () => "fixture", async (_url, init) => {
     const { messages } = JSON.parse(init.body);
-    assert.match(messages[0].content, /expresses possibility/);
-    const { draft } = JSON.parse(messages[1].content);
-    return completion(draft ? JSON.stringify({ review: "OK", final: draft }) : "You are allowed to modify it.");
+    assert.match(translationInput(messages).terms, /expresses possibility/);
+    return translationResponse("You are allowed to modify it.");
   });
   await assert.rejects(translate("并非不能修改。", "en", AbortSignal.timeout(2000)), /BILINGUAL_CONSTRAINT_MISMATCH/);
 });
+
+for (const [direction, source, good, bad, error] of [
+  ["en", "可以修改 A，但不要修改 B。", "Do not edit B, but you may edit A.", "You may edit B, but do not edit A.", "CONSTRAINT"],
+  ["zh", "You may edit A, but do not edit B.", "不要修改 B，但可以修改 A。", "禁止修改 A，但可以修改 B。", "CONSTRAINT"],
+  ["en", "只允许 A，禁止 B。", "Only A is allowed. B is forbidden.", "Only B is allowed. A is forbidden.", "CONSTRAINT"],
+  ["en", "不得超过 3 次。", "At most 3 times.", "More than 3 times.", "NUMBER"],
+  ["zh", "Do not exceed 3 retries.", "最多重试 3 次。", "至少重试 3 次。", "NUMBER"],
+  ["en", "不要改 A。", "Leave A unchanged.", "Edit A.", "CONSTRAINT"],
+  ["zh", "You do not have to edit A.", "你可以不修改 A。", "禁止修改 A。", "CONSTRAINT"],
+  ["en", "我并不是让你不要修改 A。", "I am not telling you not to edit A.", "Do not edit A.", "CONSTRAINT"],
+  ["en", "禁止 A。", "Do not A.", "Please A.", "CONSTRAINT"],
+  ["zh", "Do not A.", "禁止 A。", "请 A。", "CONSTRAINT"],
+  ["en", "缓存命中率至少为 90%。", "The cache hit rate is at least 90%.", "The cache hit rate is at most 90%.", "NUMBER"],
+  ["zh", "Retry at most 3 times.", "重试次数不得超过 3 次。", "至少重试 3 次。", "NUMBER"],
+  ["zh", "Retry fewer than 3 times.", "重试次数少于 3 次。", "重试次数不超过 3 次。", "NUMBER"],
+  ["en", "- [x] 构建\n- [ ] 部署", "- [x] Build\n- [ ] Deploy", "- [ ] Build\n- [x] Deploy", "MARKDOWN"],
+  ["zh", "- [x] Build\n- [ ] Deploy", "- [x] 构建\n- [ ] 部署", "- [ ] 构建\n- [x] 部署", "MARKDOWN"],
+  ["zh", "**Important**", "**重要**", "重要", "MARKDOWN"],
+]) {
+  test(direction + " preserves objects, bounds or formatting: " + source, async () => {
+    const values = { A: "\x60git status\x60", B: "\x60git push\x60" };
+    const original = source.replace(/\b[AB]\b/g, (name) => values[name]);
+    let answer = bad;
+    const translate = createTranslator(config, async () => "fixture", async (_url, init) => {
+      const input = translationInput(JSON.parse(init.body).messages);
+      const tokens = input.source.match(/__BP_\w+__/g) ?? [];
+      const ids = { A: tokens[0], B: tokens[1], "90%": tokens[0], "3": tokens[0] };
+      return translationResponse(answer.replace(/\b[AB]\b|90%|3/g, (name) => ids[name]));
+    });
+    const run = () => translate(original, direction, AbortSignal.timeout(2000));
+    await assert.rejects(run(), new RegExp("BILINGUAL_" + error + "_MISMATCH"));
+    answer = good;
+    assert.equal(await run(), good.replace(/\b[AB]\b/g, (name) => values[name]));
+  });
+}

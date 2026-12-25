@@ -71,8 +71,6 @@ export async function configuration(options = {}) {
     if (options[key] !== undefined && typeof options[key] !== "boolean") throw new Error("BILINGUAL_INVALID_CONFIG");
   }
   if (!["english", "error"].includes(options.outputFallback ?? "english")) throw new Error("BILINGUAL_INVALID_CONFIG");
-  const streamMode = options.streamMode ?? "balanced";
-  if (!["fast", "balanced", "quality"].includes(streamMode)) throw new Error("BILINGUAL_INVALID_CONFIG");
   if (!["silent", "error", "info"].includes(options.logLevel ?? "error")) throw new Error("BILINGUAL_INVALID_CONFIG");
   const temperature = translator.temperature ?? 0;
   if (typeof temperature !== "number" || temperature < 0 || temperature > 2) throw new Error("BILINGUAL_INVALID_CONFIG");
@@ -82,7 +80,6 @@ export async function configuration(options = {}) {
     enable: options.enable ?? true,
     inputTranslation: options.inputTranslation ?? true,
     outputTranslation: options.outputTranslation ?? true,
-    streamMode,
     translateSystem: options.translateSystem ?? false,
     previewInput: options.previewInput ?? false,
     targetModels, formerAliases,
@@ -100,7 +97,7 @@ export async function configuration(options = {}) {
     translator: {
       baseURL: base.href.replace(/\/$/, ""),
       model: translator.model,
-      timeoutMs: integer(translator.timeoutMs, 15000, 100, 120000),
+      timeoutMs: integer(translator.timeoutMs, 60000, 100, 120000),
       retries: integer(translator.retries, 1, 0, 3),
       concurrency: integer(translator.concurrency, 3, 1, 16),
       chunkChars: integer(translator.chunkChars, 2000, 100, 8000),

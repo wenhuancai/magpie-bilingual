@@ -201,7 +201,7 @@ function* streamText(block, text) {
   }
 }
 
-async function* streamEvents(body, signal, maxTextChars, report, { streamMode, chunkChars }) {
+async function* streamEvents(body, signal, maxTextChars, report, { streamParagraphs, chunkChars }) {
   let started = false;
   let stopped = false;
   let current;
@@ -243,8 +243,8 @@ async function* streamEvents(body, signal, maxTextChars, report, { streamMode, c
       if (type !== "text") yield raw;
       else if (typeof current.text !== "string" || current.text.length > maxTextChars) {
         throw new Error("BILINGUAL_TEXT_TOO_LARGE");
-      } else if (streamMode !== "quality" && event.content_block.citations == null) {
-        current.segments = new StreamSegments(streamMode, chunkChars);
+      } else if (streamParagraphs && event.content_block.citations == null) {
+        current.segments = new StreamSegments(chunkChars);
         yield* streamText(current, current.text);
       }
       continue;
@@ -369,7 +369,7 @@ async function* orderedFrames(events, translate, signal, { concurrency = 1, reme
   }
 }
 
-export function translateStream(body, translate, signal, maxTextChars, report, cancel, finish, options = { streamMode: "quality" }) {
+export function translateStream(body, translate, signal, maxTextChars, report, cancel, finish, options = {}) {
   const events = streamEvents(body, signal, maxTextChars, report, options);
   const iterator = orderedFrames(events, translate, signal, options);
   let cancelled = false;

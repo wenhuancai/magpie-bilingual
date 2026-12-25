@@ -2,7 +2,6 @@
   "enable": true,
   "inputTranslation": true,
   "outputTranslation": true,
-  "streamMode": "balanced",
   "translateSystem": false,
   "targetModels": {
     "coding": "codex/REPLACE_WITH_ENABLED_MODEL_ID"
@@ -12,7 +11,7 @@
     "trustedOrigins": ["https://api.deepseek.com"],
     "model": "deepseek-flash",
     "temperature": 0,
-    "timeoutMs": 15000,
+    "timeoutMs": 60000,
     "retries": 1,
     "concurrency": 3,
     "chunkChars": 2000,

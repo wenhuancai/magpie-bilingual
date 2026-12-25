@@ -17,6 +17,7 @@ test("classic page script initializes providers and saved switches", async () =>
   const bundle = await readFile(new URL("../page/bundle.js", import.meta.url), "utf8");
   const html = await readFile(new URL("../page/index.html", import.meta.url), "utf8");
   assert.ok(html.includes('src="bundle.js" defer'));
+  assert.doesNotMatch(html, /stream-mode|翻译模式/);
   runInNewContext(bundle, {
     document: { getElementById: node, createElement: () => ({ append() {}, addEventListener() {} }) },
     magpie: {
@@ -31,9 +32,7 @@ test("classic page script initializes providers and saved switches", async () =>
   assert.equal(node("provider").disabled, false);
   assert.equal(node("enabled").checked, true);
   assert.equal(node("input-translation").checked, true);
-  assert.equal(node("stream-mode").value, "balanced");
   assert.equal(node("persistent-cache").checked, false);
-  assert.equal(node("stream-mode").disabled, false);
   assert.equal(node("save").disabled, false);
 });
 
@@ -99,8 +98,6 @@ async function settingsPage(catalog, syncModels = async () => true) {
 test("settings page links master switch, preview notice, route tabs, and dirty save flow", async () => {
   const { node, saved } = await settingsPage();
   assert.equal(node("advanced").open, true);
-  assert.equal(node("stream-mode").value, "quality");
-  assert.equal(node("stream-mode").disabled, false);
   assert.equal(node("preview-notice").hidden, false);
   assert.equal(node("route-tabs").hidden, false);
   assert.equal(node("route-tabs").children.length, 3);
@@ -131,12 +128,8 @@ test("settings page links master switch, preview notice, route tabs, and dirty s
   node("preview-input").checked = false;
   node("preview-input").dispatch("change");
   assert.match(node("preview-notice").textContent, /恢复工作模型正常回复/);
-  assert.equal(node("stream-mode").disabled, true);
   node("output-translation").checked = true;
   node("output-translation").dispatch("change");
-  assert.equal(node("stream-mode").disabled, false);
-  node("stream-mode").value = "fast";
-  node("stream-mode").dispatch("change");
   node("persistent-cache").checked = true;
   node("persistent-cache").dispatch("change");
 
@@ -144,7 +137,7 @@ test("settings page links master switch, preview notice, route tabs, and dirty s
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(saved().targetModels.review, "codex/gpt-5.4-mini");
   assert.equal(saved().previewInput, false);
-  assert.equal(saved().streamMode, "fast");
+  assert.equal(Object.hasOwn(saved(), "streamMode"), false);
   assert.equal(saved().persistentCache, true);
   assert.equal(node("preview-notice").hidden, true);
   assert.equal(node("status").dataset.tone, "success");

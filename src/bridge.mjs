@@ -30,8 +30,7 @@ function streamTranslator(translate, config, session, report) {
   const pending = new Map();
   const completed = session ? null : new MemoryCache(config.cacheTTL, config.cacheEntries);
   return async (text) => {
-    // Preserve indentation on code lines. Fast mode often leaves a single
-    // space in front of the next sentence after emitting punctuation.
+    // Keep code indentation in the source while sharing equivalent paragraphs.
     const prefix = text.match(/^ {1,3}(?=\S)/)?.[0] ?? "";
     const source = text.slice(prefix.length).trimEnd();
     if (!source) return text;
@@ -172,10 +171,10 @@ export async function createBridge(options, getKey, { fetcher = fetch, logger = 
           cache.set(id, previous === undefined || previous === text ? text : null);
         }
       };
-      const streamMode = body.stream && !expectsCitations(body) ? config.streamMode : "quality";
+      const streamParagraphs = body.stream && !expectsCitations(body);
       const translateReply = (text) => prepared
-        ? prepared.toChinese(text, streamMode !== "quality")
-        : translate(text, "zh", signal, session, streamMode !== "quality");
+        ? prepared.toChinese(text, streamParagraphs)
+        : translate(text, "zh", signal, session, streamParagraphs);
       const translateOutput = body.stream ? streamTranslator(translateReply, config, session, report) : translateReply;
       const toChinese = async (text, block) => {
         let result;
@@ -203,7 +202,7 @@ export async function createBridge(options, getKey, { fetcher = fetch, logger = 
         streaming = true;
         return new Response(translateStream(response.body, toChinese, signal, config.maxTextChars, report,
           () => controller.abort(), finish, {
-            streamMode,
+            streamParagraphs,
             chunkChars: config.translator.chunkChars,
             concurrency: config.translator.concurrency,
             remember,

@@ -8,6 +8,7 @@
 | --- | --- |
 | [index.mjs](../index.mjs) | 注册 Magpie 供应商、设置页服务和凭据加载逻辑 |
 | [src/](../src/) | 请求路由、模型目录、翻译规则、文本保护与流式协议处理 |
+| [src/dsh-prompt.mjs](../src/dsh-prompt.mjs) | Codex 双向对话提示和三段式审校解析，术语由 [translation-rules.mjs](../src/translation-rules.mjs) 按需提供 |
 | [page/](../page/) | 设置页源码、样式、图标和构建产物 |
 | [scripts/](../scripts/) | 设置页构建、隔离宿主测试和真实模型验证 |
 | [test/](../test/) | Node.js 回归测试，模拟供应商集中在 [fixtures/](../test/fixtures/) |

@@ -27,7 +27,6 @@ function readForm() {
     persistentCache: element("persistent-cache").checked,
     inputTranslation: element("input-translation").checked,
     outputTranslation: element("output-translation").checked,
-    streamMode: element("stream-mode").value,
   };
 }
 
@@ -40,7 +39,6 @@ function syncForm() {
   element("direction-hint").hidden = !on || input.checked || output.checked;
   const notice = element("preview-notice");
   const preview = element("preview-input").checked;
-  element("stream-mode").disabled = !on || (!input.checked && (!output.checked || preview));
   notice.hidden = !preview && !current.previewInput;
   notice.textContent = preview
     ? "仅预览发出的译文。启用期间对话只返回译后文本，不调用工作模型。"
@@ -330,7 +328,6 @@ async function start() {
   element("advanced").open = current.previewInput === true;
   element("input-translation").checked = current.inputTranslation !== false;
   element("output-translation").checked = current.outputTranslation !== false;
-  element("stream-mode").value = current.streamMode ?? "balanced";
   element("alias").value = "";
   baseline = JSON.stringify(readForm());
   await refresh();
@@ -383,7 +380,7 @@ async function start() {
     try { applyRoute(); } catch (error) { status(error.message, "error"); }
   });
   cacheControls();
-  for (const id of ["base-url", "translator-model", "enabled", "preview-input", "persistent-cache", "input-translation", "output-translation", "stream-mode"]) {
+  for (const id of ["base-url", "translator-model", "enabled", "preview-input", "persistent-cache", "input-translation", "output-translation"]) {
     element(id).addEventListener("input", syncForm);
     element(id).addEventListener("change", syncForm);
   }

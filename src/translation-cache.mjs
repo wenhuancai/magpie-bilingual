@@ -152,10 +152,11 @@ export function translationCache(config, report) {
         return { version, rows, history };
       });
     },
-    set(version, id, value) {
+    setMany(version, entries) {
       return access((db) => {
-        db.prepare(`INSERT OR REPLACE INTO records SELECT ?, generation, ? FROM sessions
-          WHERE generation = ?`).run(id, value, version);
+        const save = db.prepare(`INSERT OR REPLACE INTO records SELECT ?, generation, ? FROM sessions
+          WHERE generation = ?`);
+        for (const [id, value] of entries) save.run(id, value, version);
         limitSize(db, maxBytes);
       });
     },

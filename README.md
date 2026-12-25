@@ -19,7 +19,7 @@ magpie plugin add github:wenhuancai/magpie-bilingual
 ## 详细文档
 
 - [安装与模型选择](docs/setup.md) · macOS 安装、模型同步、别名和常见问题
-- [翻译模式与隐私](docs/translation.md) · 极速、均衡、质量模式，译文预览和数据处理
+- [翻译与隐私](docs/translation.md) · Codex 对话翻译与审校，译文预览和数据处理
 - [配置参考](docs/configuration.md) · 自定义翻译服务、缓存、超时与重试
 - [开发与测试](docs/development.md) · 目录结构、构建命令、测试计划和历史资料
 

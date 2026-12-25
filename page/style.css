@@ -51,6 +51,9 @@ details { margin-top: 18px; padding-top: 14px; border-top: 1px dashed var(--magp
 summary { cursor: pointer; font-size: 13px; font-weight: 500; color: var(--magpie-muted, inherit); user-select: none; }
 summary:hover, details[open] > summary { color: var(--magpie-fg); }
 .advanced-body { display: grid; gap: 16px; margin-top: 14px; }
+.cache-tools { display: grid; gap: 6px; min-width: 0; }
+.cache-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.cache-actions select { flex: 1 1 240px; }
 footer { position: sticky; bottom: 0; background: var(--magpie-card, Canvas); display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px 0; border-top: 1px solid var(--magpie-line, color-mix(in srgb, currentColor 13%, transparent)); }
 #status { font-size: 12px; line-height: 1.5; color: var(--magpie-muted, inherit); }
 #status[data-tone="dirty"] { color: var(--magpie-fg); font-weight: 500; }

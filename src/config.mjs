@@ -93,6 +93,8 @@ export async function configuration(options = {}) {
     cacheTTL: integer(options.cacheTTL, 1800000, 0, 86400000),
     cacheEntries: integer(options.cacheEntries, 256, 0, 10000),
     persistentCache: options.persistentCache ?? false,
+    sessionIdleDays: integer(options.sessionIdleDays, 30, 1, 365),
+    cacheMaxMiB: integer(options.cacheMaxMiB, 128, 1, 4096),
     outputFallback: options.outputFallback ?? "english",
     logLevel: options.logLevel ?? "error",
     translator: {

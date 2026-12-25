@@ -68,6 +68,7 @@ export function protect(text) {
 
   return {
     masked,
+    tokenValues: expectedTokens.map(expand),
     numericTokens: new Set(expectedTokens.filter((token) => /^[-+]?\d/.test(expand(token)))),
     plain: masked.replace(exactTokenPattern, ""),
     restore(translated) {

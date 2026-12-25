@@ -1,6 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { protect, splitText, hasChinese, digest, MemoryCache } from "./text.mjs";
-import { systemPromptFor, isPlainReply, rememberTerms, checkTranslation, RETRY_HINTS } from "./translation-rules.mjs";
+import { DRAFT, reviewPromptFor, systemPromptFor, isPlainReply, rememberTerms, checkTranslation, RETRY_HINTS } from "./translation-rules.mjs";
+import { needsReview } from "./translation-constraints.mjs";
 import { readFrames } from "./protocol.mjs";
 import { translationCache } from "./translation-cache.mjs";
 
@@ -62,6 +63,28 @@ function validateChunkTranslation(chunk, translated, direction, numericTokens) {
   return natural;
 }
 
+function reviewedText(content, draft) {
+  let review;
+  try { review = JSON.parse(content); } catch { throw new Error("BILINGUAL_INVALID_REVIEW"); }
+  const notes = Array.isArray(review?.review) ? review.review : [review?.review];
+  if (!notes.length || !notes.every((note) => typeof note === "string" && note.trim())
+    || typeof review.final !== "string" || !review.final.trim()
+    || Object.keys(review).length !== 2
+    || (notes.length === 1 && notes[0].trim() === "OK" && review.final.trim() !== draft.trim())
+    || /<\/?(?:review|translation|final)>|^\s*\{\s*"(?:review|final)"\s*:/im.test(review.final)) {
+    throw new Error("BILINGUAL_INVALID_REVIEW");
+  }
+  return review.final;
+}
+
+function adjacentContext(chunks, index) {
+  const excerpt = (text) => text?.replace(PLACEHOLDER_REGEX, "[…]");
+  return {
+    before: excerpt(chunks[index - 1])?.slice(-240),
+    after: excerpt(chunks[index + 1])?.slice(0, 240),
+  };
+}
+
 export async function readLimited(response, limit, signal) {
   const reader = response.body?.getReader();
   if (!reader) return "";
@@ -111,7 +134,7 @@ export function createTranslator(config, getKey, fetcher = fetch, report = () =>
     }
   }
   const { baseURL, model, temperature, chunkChars } = config.translator;
-  const recipe = JSON.stringify(["dsh-v1", baseURL, model, temperature, chunkChars]);
+  const recipe = JSON.stringify(["dsh-v3", config.streamMode, baseURL, model, temperature, chunkChars]);
   const sessionTerms = new MemoryCache(config.cacheTTL, config.cacheEntries);
   let active = 0;
   const waiters = [];
@@ -132,9 +155,8 @@ export function createTranslator(config, getKey, fetcher = fetch, report = () =>
     else active--;
   }
 
-  async function translateChunk(chunk, direction, key, signal, prompt, numericTokens, stream) {
+  async function complete(key, signal, prompt, content, stream, parse) {
     let correction = "";
-    const prefix = chunk.match(/^\s*/)[0];
     for (let attempt = 0; attempt <= config.translator.retries; attempt++) {
       signal.throwIfAborted();
       const timeout = AbortSignal.any([signal, AbortSignal.timeout(config.translator.timeoutMs)]);
@@ -155,7 +177,7 @@ export function createTranslator(config, getKey, fetcher = fetch, report = () =>
               && config.translator.model === "deepseek-flash" ? { thinking: { type: "disabled" } } : {}),
             messages: [
               { role: "system", content: prompt + correction },
-              { role: "user", content: chunk },
+              { role: "user", content },
             ],
           }),
         });
@@ -178,10 +200,9 @@ export function createTranslator(config, getKey, fetcher = fetch, report = () =>
         if (typeof translated !== "string" || !translated.trim() || (finish != null && finish !== "stop")) {
           throw new Error("BILINGUAL_INVALID_TRANSLATION");
         }
-        const natural = validateChunkTranslation(chunk, translated, direction, numericTokens);
+        const result = parse(translated);
         report("translation_success", { latencyMs: Date.now() - started });
-        const text = prefix + translated.trim() + chunk.match(/\s*$/)[0];
-        return { text, natural };
+        return result;
       } catch (error) {
         report("translation_failure", { latencyMs: Date.now() - started });
         signal.throwIfAborted();
@@ -193,9 +214,30 @@ export function createTranslator(config, getKey, fetcher = fetch, report = () =>
     throw new Error("BILINGUAL_TRANSLATION_FAILED");
   }
 
-  // Read the clear generation and all missing history rows in one transaction.
+  async function translateChunk({ chunks, index, prose, direction, key, signal, preferences, numericTokens, stream }) {
+    const source = chunks[index];
+    const review = config.streamMode === "quality" || (config.streamMode === "balanced" && needsReview(prose, direction));
+    const prompt = systemPromptFor(direction, prose, preferences, source, review);
+    function validate(text) {
+      const natural = validateChunkTranslation(source, text, direction, numericTokens);
+      const prefix = source.match(/^\s*/)[0];
+      const suffix = source.match(/\s*$/)[0];
+      return { text: prefix + text.trim() + suffix, natural };
+    }
+    if (!review) return complete(key, signal, prompt, source, stream, validate);
+
+    // Reuse a complete draft across review retries. Only the final passes the
+    // same checks as a single-pass translation and can reach the cache.
+    const input = { source, ...adjacentContext(chunks, index) };
+    const draft = await complete(key, signal, prompt + "\n" + DRAFT, JSON.stringify(input), false, (text) => text.trim());
+    const reviewInput = JSON.stringify({ ...input, draft });
+    return complete(key, signal, reviewPromptFor(direction, prose, preferences), reviewInput, false,
+      (text) => validate(reviewedText(text, draft)));
+  }
+
+  // Read the session generation and all missing history rows in one transaction.
   // Snapshot hits before translating any misses so writes cannot evict later turns.
-  async function lookup(ids, input) {
+  async function lookup(session, ids, input, historyKeys, expected) {
     const entries = new Map();
     function missing(version) {
       const keys = [];
@@ -208,11 +250,12 @@ export function createTranslator(config, getKey, fetcher = fetch, report = () =>
       return keys;
     }
     if (!disk) missing(0);
-    const saved = disk && await disk.getMany(missing);
+    const saved = disk && await disk.getMany(session, missing, historyKeys, expected);
     if (saved) {
-      for (const [id, row] of saved.rows) entries.set(id, row);
+      const expires = Date.now() + config.cacheTTL;
+      for (const [id, masked] of saved.rows) entries.set(id, { masked, expires });
     }
-    return { version: saved?.version ?? (disk ? null : 0), entries };
+    return { version: saved?.version ?? (disk ? null : 0), entries, history: saved?.history };
   }
 
   function subscribe(key, signal, run) {
@@ -242,19 +285,21 @@ export function createTranslator(config, getKey, fetcher = fetch, report = () =>
       const key = await getKey();
       if (!key || !config.translator.model) throw new Error("BILINGUAL_TRANSLATOR_NOT_CONFIGURED");
       const outputs = [];
-      const preferences = new Map(session ? sessionTerms.get(session) : undefined);
+      const termKey = version + ":" + session;
+      const preferences = new Map(session ? sessionTerms.get(termKey) : undefined);
       const chunks = splitText(protectedText.masked, config.translator.chunkChars);
       const stream = streaming && direction === "zh" && chunks.length === 1 && isPlainReply(protectedText.masked)
         && !/\d/.test(protectedText.masked)
         && new URL(config.translator.baseURL).origin === "https://api.deepseek.com";
-      for (const chunk of chunks) {
+      for (const [index, chunk] of chunks.entries()) {
         const natural = chunk.replace(PLACEHOLDER_REGEX, " ");
         if (!needsTranslation(natural, direction)) {
           outputs.push(chunk);
           continue;
         }
-        const prompt = systemPromptFor(direction, natural, preferences, chunk);
-        const result = await translateChunk(chunk, direction, key, signal, prompt, protectedText.numericTokens, stream);
+        const result = await translateChunk({
+          chunks, index, prose: natural, direction, key, signal, preferences, numericTokens: protectedText.numericTokens, stream,
+        });
         outputs.push(result.text);
         if (direction === "en") rememberTerms(preferences, result.natural, natural);
         else rememberTerms(preferences, natural, result.natural);
@@ -268,18 +313,18 @@ export function createTranslator(config, getKey, fetcher = fetch, report = () =>
           const tokens = protectedText.masked.match(PLACEHOLDER_REGEX) ?? [];
           const indices = new Map(tokens.map((token, index) => [token, index]));
           const stable = masked.replace(PLACEHOLDER_REGEX, (token) => "__BP_0_" + indices.get(token) + "__");
-          await disk.set(id, stable, version);
+          await disk.set(version, id, stable);
         }
         cache.set(version + ":" + id, entry);
       }
       if (session) {
         if (preferences.size) {
           // Another request in this session may have learned a term while we were translating.
-          const latest = sessionTerms.get(session) ?? new Map();
+          const latest = sessionTerms.get(termKey) ?? new Map();
           for (const [term, value] of preferences) {
             if (!latest.has(term)) latest.set(term, value);
           }
-          sessionTerms.set(session, latest);
+          sessionTerms.set(termKey, latest);
         }
       }
       return entry;
@@ -290,7 +335,7 @@ export function createTranslator(config, getKey, fetcher = fetch, report = () =>
     return digest(recipe + ":" + session + ":" + direction + ":" + text);
   }
 
-  async function translate(text, direction, signal, session = "", streaming = false, batch) {
+  async function translate(text, direction, signal, session = "", streaming = false, batch, expected) {
     signal.throwIfAborted();
     if (text.length > config.maxTextChars) throw new Error("BILINGUAL_TEXT_TOO_LARGE");
     if (!needsTranslation(text, direction)) return text;
@@ -298,7 +343,7 @@ export function createTranslator(config, getKey, fetcher = fetch, report = () =>
       try { JSON.parse(text); return text; } catch { /* Markdown or prose starting with a bracket. */ }
     }
     const id = enabled && session && (batch?.ids.get(text) ?? cacheId(text, session, direction));
-    const snapshot = id && (batch ?? await lookup([id], false));
+    const snapshot = id && (batch ?? await lookup(session, [id], false, [], expected));
     signal.throwIfAborted();
     const version = snapshot?.version;
     const key = version + ":" + id;
@@ -335,15 +380,23 @@ export function createTranslator(config, getKey, fetcher = fetch, report = () =>
     return entry.value;
   }
 
-  translate.prepareInput = async (texts, session, signal) => {
+  translate.prepareSession = async (texts, session, signal, historyKeys) => {
     const ids = new Map();
     for (const text of texts) {
       if (hasChinese(text) && !ids.has(text)) ids.set(text, cacheId(text, session, "en"));
     }
-    if (!ids.size) return (text) => translate(text, "en", signal, session);
-    const batch = await lookup([...ids.values()], true);
+    const batch = await lookup(session, [...ids.values()], true, historyKeys);
     batch.ids = ids;
-    return (text) => translate(text, "en", signal, session, false, batch);
+    return {
+      toEnglish: (text) => translate(text, "en", signal, session, false, batch),
+      toChinese: (text, stream) => translate(text, "zh", signal, session, stream, undefined, batch.version),
+      history: batch.history,
+      saveHistory: disk && batch.version ? (keys, value) => disk.remember(batch.version, keys, value) : undefined,
+    };
+  };
+  translate.prepareInput = async (texts, session, signal) => {
+    const prepared = await translate.prepareSession(texts, session, signal, []);
+    return prepared.toEnglish;
   };
   return translate;
 }

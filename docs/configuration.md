@@ -37,7 +37,7 @@ magpie provider models bilingual all
 | `enable` | `true` | 翻译总开关 |
 | `inputTranslation` / `outputTranslation` | `true` | 分别控制输入译英、输出译中 |
 | `translateSystem` | `false` | 是否翻译 `system` 提示词 |
-| `streamMode` | `"balanced"` | 流式回复翻译模式，可选 `"fast"`、`"balanced"`、`"quality"` |
+| `streamMode` | `"balanced"` | `"fast"` 按句翻译。`"balanced"` 按段翻译，识别到权限、条件或多重否定等内容时额外审校一次。`"quality"` 对输入和回复逐块初译、审校，每块通常请求两次 |
 | `previewInput` | `false` | 调试预览模式：仅回显处理后的请求文本，不调用工作模型 |
 | `targetModels` | `{}` | 虚拟别名到原生 `provider/model` 的映射 |
 | `formerAliases` | `{}` | 旧客户端 ID 到原生模型的映射，仅在该目标仍被选中时接受旧 ID，列表中只发布当前 ID |
@@ -46,15 +46,17 @@ magpie provider models bilingual all
 | `timeoutMs` | `120000` | 整个请求（含流与翻译）的总时限 |
 | `maxTextChars` | `100000` | 单文本块最大字符数 |
 | `maxBodyBytes` | `20971520` | JSON 请求/响应体上限（含图片，约 20 MB） |
-| `cacheTTL` / `cacheEntries` | `1800000` / `256` | 内存及磁盘缓存有效期（ms）和最大条数，任一设为 `0` 可关闭 |
-| `persistentCache` | `false` | 同一会话按模型和翻译参数复用本机保存的译文，详见[缓存与清理](translation.md#并发与缓存) |
+| `cacheTTL` / `cacheEntries` | `1800000` / `256` | 内存缓存有效期（毫秒）和普通内存缓存条数。任一设为 `0` 时同时关闭内存和持久化复用 |
+| `persistentCache` | `false` | 保存同一会话的译文和英文回复，详见[缓存与清理](translation.md#并发与缓存) |
+| `sessionIdleDays` | `30` | 持久化记录的会话闲置期限，1 至 365 天。会话再次使用时续期 |
+| `cacheMaxMiB` | `128` | 翻译数据库的有效数据和索引总上限，1 至 4096 MiB。超出后按最近使用时间从早到晚移除整个会话 |
 | `outputFallback` | `"english"` | 输出翻译失败时使用 `"english"`（回退原文）或 `"error"`（报错） |
 | `logLevel` | `"error"` | 日志级别可选 `"silent"` / `"error"` / `"info"` |
 | `translator.baseURL` | `https://api.deepseek.com` | OpenAI-compatible 翻译接口地址 |
 | `translator.model` | 设置页预填 `deepseek-flash` | 翻译模型名称 |
 | `translator.trustedOrigins` | `["https://api.deepseek.com"]` | 允许出站的 HTTPS origin 白名单 |
 | `translator.timeoutMs` | `15000` | 单次翻译调用时限 |
-| `translator.retries` | `1` | 额外重试次数，上限 `3`。鉴权或参数错误会直接返回 |
+| `translator.retries` | `1` | 每个阶段的额外重试次数，上限 `3`。鉴权或参数错误会直接返回 |
 | `translator.concurrency` | `3` | 翻译请求的并发上限（1–16）。流式回复按原顺序输出，设为 1 可逐段串行翻译 |
 | `translator.chunkChars` | `2000` | 长文本切块大小（自动避开占位符边界） |
 | `translator.temperature` | `0` | 翻译采样温度 |

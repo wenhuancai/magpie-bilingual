@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { loadCatalog, publishedAliases } from "./catalog.mjs";
 import { todayStats } from "./translation-stats.mjs";
-import { clearTranslations } from "./translation-cache.mjs";
+import { clearTranslations, listSessions } from "./translation-cache.mjs";
 
 const pageFile = (name) => readFile(new URL("../page/" + name, import.meta.url), "utf8");
 
@@ -72,7 +72,9 @@ export async function pageHandler(gateway, port, aliases) {
     if (request.method === "POST" && url.pathname === "/" + catalogPath + "/clear" && source === "null") {
       const cors = { ...headers, "access-control-allow-origin": "null" };
       try {
-        await clearTranslations();
+        const session = await request.text();
+        if (session && !/^[a-f0-9]{64}$/.test(session)) return new Response(null, { status: 400, headers: cors });
+        await clearTranslations(session || undefined);
         return new Response(null, { status: 204, headers: cors });
       } catch {
         return new Response(null, { status: 500, headers: cors });
@@ -92,6 +94,14 @@ export async function pageHandler(gateway, port, aliases) {
         "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
           + "connect-src 'self' " + origin + "; frame-ancestors 'self' wails: http://wails.localhost https://wails.localhost; base-uri 'none'; form-action 'none'",
       } });
+    }
+    if (url.pathname === "/" + catalogPath + "/sessions") {
+      const cors = { ...headers, "access-control-allow-origin": "null" };
+      try {
+        return Response.json(await listSessions(), { headers: cors });
+      } catch {
+        return new Response(null, { status: 503, headers: cors });
+      }
     }
     if (url.pathname === "/" + catalogPath + "/stats") {
       const cors = { ...headers, "access-control-allow-origin": "null" };

@@ -354,7 +354,7 @@ async function* orderedFrames(events, translate, signal, { concurrency = 1, reme
       if (typeof event === "string") {
         yield event;
       } else if (event.stop) {
-        if (event.block.started) remember?.(event.block.text, event.block.output, event.block.index);
+        if (event.block.started) await remember?.(event.block.text, event.block.output, event.block.index);
         yield event.stop;
       } else if (event.raw) {
         event.block.output += event.original;

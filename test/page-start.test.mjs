@@ -100,7 +100,7 @@ test("settings page links master switch, preview notice, route tabs, and dirty s
   const { node, saved } = await settingsPage();
   assert.equal(node("advanced").open, true);
   assert.equal(node("stream-mode").value, "quality");
-  assert.equal(node("stream-mode").disabled, true);
+  assert.equal(node("stream-mode").disabled, false);
   assert.equal(node("preview-notice").hidden, false);
   assert.equal(node("route-tabs").hidden, false);
   assert.equal(node("route-tabs").children.length, 3);

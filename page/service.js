@@ -37,8 +37,13 @@
       if (!response.ok) throw new Error("统计暂不可用");
       return response.json();
     },
-    async clearTranslations() {
-      const response = await fetch(endpoint + "/clear", { method: "POST", redirect: "error", signal: AbortSignal.timeout(5000) });
+    async cacheSessions() {
+      const response = await fetch(endpoint + "/sessions", { redirect: "error", signal: AbortSignal.timeout(5000) });
+      if (!response.ok) throw new Error("无法读取缓存会话");
+      return response.json();
+    },
+    async clearTranslations(session = "") {
+      const response = await fetch(endpoint + "/clear", { method: "POST", body: session, redirect: "error", signal: AbortSignal.timeout(5000) });
       if (!response.ok) throw new Error("清理失败");
     },
     async syncModels(targets) {

@@ -40,7 +40,7 @@ function syncForm() {
   element("direction-hint").hidden = !on || input.checked || output.checked;
   const notice = element("preview-notice");
   const preview = element("preview-input").checked;
-  element("stream-mode").disabled = !on || !output.checked || preview;
+  element("stream-mode").disabled = !on || (!input.checked && (!output.checked || preview));
   notice.hidden = !preview && !current.previewInput;
   notice.textContent = preview
     ? "仅预览发出的译文。启用期间对话只返回译后文本，不调用工作模型。"
@@ -266,6 +266,58 @@ async function save(event) {
   }
 }
 
+function cacheControls() {
+  const sessions = element("cache-session");
+  const single = element("clear-session");
+  const all = element("clear-cache");
+  const advanced = element("advanced");
+  element("cache-policy").textContent = "按最近使用时间排序。闲置 " + (current.sessionIdleDays ?? 30)
+    + " 天后清理，超过 " + (current.cacheMaxMiB ?? 128) + " MiB 时优先移除最久未使用的会话。";
+  let busy = false;
+  async function refreshSessions() {
+    if (!advanced.open || !magpie.cacheSessions || busy) return;
+    busy = true;
+    sessions.disabled = single.disabled = all.disabled = true;
+    const prompt = document.createElement("option");
+    prompt.value = "";
+    prompt.textContent = "正在读取会话…";
+    sessions.replaceChildren(prompt);
+    try {
+      const rows = await magpie.cacheSessions();
+      prompt.textContent = rows.length ? "选择要清理的会话" : "暂无已保存的会话";
+      for (const { id, touched } of rows) {
+        const option = document.createElement("option");
+        option.value = id;
+        option.textContent = new Date(touched).toLocaleString("zh-CN") + " · " + id.slice(0, 8);
+        sessions.append(option);
+      }
+      sessions.disabled = !rows.length;
+    } catch {
+      prompt.textContent = "读取失败，请重新展开后重试";
+    } finally { busy = false; all.disabled = false; }
+  }
+  async function clear(id) {
+    if (busy) return;
+    busy = true;
+    sessions.disabled = single.disabled = all.disabled = true;
+    try {
+      await magpie.clearTranslations(id);
+      status(id ? "已清理所选会话的缓存。" : "已清理全部会话的缓存。", "success");
+    } catch {
+      status("清理失败，请检查插件服务后重试。", "error");
+    } finally {
+      busy = false;
+      all.disabled = false;
+      await refreshSessions();
+    }
+  }
+  sessions.addEventListener("change", () => { single.disabled = !sessions.value; });
+  single.addEventListener("click", () => { if (sessions.value) void clear(sessions.value); });
+  all.addEventListener("click", () => clear(""));
+  advanced.addEventListener("toggle", refreshSessions);
+  void refreshSessions();
+}
+
 async function start() {
   await magpie.ready;
   current = await magpie.options.get() ?? {};
@@ -330,16 +382,7 @@ async function start() {
   element("apply-route").addEventListener("click", () => {
     try { applyRoute(); } catch (error) { status(error.message, "error"); }
   });
-  const clear = element("clear-cache");
-  clear.addEventListener("click", async () => {
-    clear.disabled = true;
-    try {
-      await magpie.clearTranslations();
-      status("已清理本机保存的译文。", "success");
-    } catch {
-      status("清理失败，请检查插件服务后重试。", "error");
-    } finally { clear.disabled = false; }
-  });
+  cacheControls();
   for (const id of ["base-url", "translator-model", "enabled", "preview-input", "persistent-cache", "input-translation", "output-translation", "stream-mode"]) {
     element(id).addEventListener("input", syncForm);
     element(id).addEventListener("change", syncForm);

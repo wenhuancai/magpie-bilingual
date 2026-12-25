@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { configuration } from "./config.mjs";
 import { digest, hasChinese, MemoryCache } from "./text.mjs";
+import { historyKeys, encodeOriginal, decodeOriginal } from "./session-history.mjs";
 import { createTranslator, readLimited } from "./translator.mjs";
 import {
   createPreviewResponse,
@@ -67,21 +68,6 @@ function* inputTexts(body, translateSystem) {
   if (translateSystem) yield* texts(body.system);
 }
 
-// Hash the client-visible prefix before translating or restoring any turns.
-function historyContexts(body, session, target) {
-  let prefix = digest(session + ":" + target);
-  const contexts = [];
-  for (const { role, content } of body.messages) {
-    contexts.push(prefix);
-    const blocks = typeof content === "string" ? [{ type: "text", text: content }] : content;
-    const normalized = Array.isArray(blocks) ? blocks.map((block) =>
-      block?.type === "text" ? ["text", block.text] : block) : blocks;
-    prefix = digest(prefix + JSON.stringify([role, normalized]));
-  }
-  contexts.push(prefix);
-  return contexts;
-}
-
 export async function createBridge(options, getKey, { fetcher = fetch, logger = console.warn, onMetric } = {}) {
   const config = await configuration(options);
   const routes = new Map(Object.entries({ ...config.formerAliases, ...config.targetModels }));
@@ -128,20 +114,27 @@ export async function createBridge(options, getKey, { fetcher = fetch, logger = 
       const sessionId = request.headers.get("x-magpie-session") || body.metadata?.user_id;
       const session = typeof sessionId === "string" && sessionId ? digest(sessionId) : "";
       const reuse = config.enable && session && config.cacheEntries && config.cacheTTL;
-      const contexts = reuse && config.outputTranslation ? historyContexts(body, session, target) : [];
-      const historyKey = (text) => session + ":" + target + ":" + digest(text);
+      const historyPlan = reuse && config.outputTranslation ? historyKeys(body, session, target) : undefined;
+      const prepared = reuse ? await translate.prepareSession(
+        config.inputTranslation ? inputTexts(body, config.translateSystem) : [], session, signal,
+        historyPlan ? [...historyPlan.keys.values()].flat() : [],
+      ) : undefined;
       const restoreEnglish = (text, index, block) => {
         if (!session) { if (hasChinese(text)) report("history_session_missing"); return text; }
-        const key = historyKey(text);
-        const exact = history.get(contexts[index] + ":" + block + ":" + key);
-        // A truncated history can lack the original prefix. Only use an unambiguous match.
-        const previous = exact === undefined ? uniqueHistory.get(key) : exact;
+        const ids = historyPlan?.keys.get(index + ":" + block);
+        if (!ids) return text;
+        let previous;
+        if (prepared.history) {
+          const hit = ids.find((id) => prepared.history.has(id));
+          if (hit) previous = decodeOriginal(prepared.history.get(hit), text);
+        } else if (!config.persistentCache) {
+          previous = history.get(ids[0]);
+          if (previous === undefined && ids[1]) previous = uniqueHistory.get(ids[1]);
+        }
         if (!previous && hasChinese(text)) report("history_miss");
         return previous ?? text;
       };
-      const toEnglish = reuse && config.inputTranslation
-        ? await translate.prepareInput(inputTexts(body, config.translateSystem), session, signal)
-        : (text) => translate(text, "en", signal, session);
+      const toEnglish = prepared?.toEnglish ?? ((text) => translate(text, "en", signal, session));
       await transformRequestBody(body, {
         enable: config.enable,
         inputTranslation: config.inputTranslation,
@@ -167,17 +160,22 @@ export async function createBridge(options, getKey, { fetcher = fetch, logger = 
       const outputHeaders = new Headers(response.headers);
       outputHeaders.delete("content-length");
       outputHeaders.delete("content-encoding");
-      const remember = (text, result, block) => {
-        if (!reuse || result === text) return;
-        const key = historyKey(result);
-        const location = contexts.at(-1) + ":" + block + ":" + key;
+      const remember = async (text, result, block) => {
+        if (!historyPlan || result === text || result.includes("[翻译暂不可用，以上为原文。]")) return;
+        const [location, key] = historyPlan.pair(result, block);
+        if (config.persistentCache) {
+          await prepared.saveHistory?.([location, key], encodeOriginal(text, result));
+          return;
+        }
         for (const [cache, id] of [[history, location], [uniqueHistory, key]]) {
           const previous = cache.get(id);
           cache.set(id, previous === undefined || previous === text ? text : null);
         }
       };
       const streamMode = body.stream && !expectsCitations(body) ? config.streamMode : "quality";
-      const translateReply = (text) => translate(text, "zh", signal, session, streamMode !== "quality");
+      const translateReply = (text) => prepared
+        ? prepared.toChinese(text, streamMode !== "quality")
+        : translate(text, "zh", signal, session, streamMode !== "quality");
       const translateOutput = body.stream ? streamTranslator(translateReply, config, session, report) : translateReply;
       const toChinese = async (text, block) => {
         let result;
@@ -190,7 +188,7 @@ export async function createBridge(options, getKey, { fetcher = fetch, logger = 
           result = text + "\n\n[翻译暂不可用，以上为原文。]";
           outputHeaders.set("x-bilingual-translation-fallback", "true");
         }
-        if (!body.stream) remember(text, result, block);
+        if (!body.stream) await remember(text, result, block);
         return result;
       };
       if (!response.ok || !config.enable || !config.outputTranslation || path.endsWith("/count_tokens")) {

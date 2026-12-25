@@ -22,6 +22,9 @@
   "maxTextChars": 100000,
   "cacheTTL": 1800000,
   "cacheEntries": 256,
+  "persistentCache": false,
+  "sessionIdleDays": 30,
+  "cacheMaxMiB": 128,
   "outputFallback": "english",
   "logLevel": "error"
 }

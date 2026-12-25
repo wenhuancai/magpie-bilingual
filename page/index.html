@@ -64,11 +64,11 @@
           <label><input id="input-translation" type="checkbox"><span><strong>中文输入译为英文</strong><small>发送前将提问中的中文译为英文；若翻译失败则中止发送，避免原文误发。</small></span></label>
           <label><input id="output-translation" type="checkbox"><span><strong>模型回复译回中文</strong><small>将模型回复的自然语言译为简体中文；若翻译暂不可用则显示原文并附提示。</small></span></label>
         </div>
-        <label class="stream-mode">流式回复翻译模式
+        <label class="stream-mode">翻译模式
           <select id="stream-mode">
             <option value="fast">极速 · 逐句校验后显示，请求较多</option>
-            <option value="balanced" selected>均衡 · 按段翻译，整段校验后显示</option>
-            <option value="quality">质量 · 等完整文本块再翻译</option>
+            <option value="balanced" selected>均衡 · 按段翻译，遇到权限、条件或多重否定时自动审校</option>
+            <option value="quality">质量 · 输入与回复均先初译再审校，每块两次请求</option>
           </select>
         </label>
         <p id="direction-hint" class="hint warn-hint" hidden>两个翻译方向均未勾选，当前不会执行任何翻译。</p>
@@ -77,10 +77,18 @@
           <summary>高级与调试</summary>
           <div class="advanced-body">
             <div class="switches">
-              <label><input id="persistent-cache" type="checkbox"><span><strong>在本机保存译文</strong><small>同一会话重启后可复用。译文以明文保存在本机，关闭后停止读写。清理会删除所有会话的磁盘译文。</small></span></label>
+              <label><input id="persistent-cache" type="checkbox"><span><strong>在本机保存会话翻译</strong><small>重启后可恢复同一会话的译文和英文回复。自然语言以明文保存，已识别的代码和密钥用占位符替代。关闭后停止读写。</small></span></label>
               <label><input id="preview-input" type="checkbox"><span><strong>仅预览发出的译文（调试模式）</strong><small>开启期间，对话仅回显处理后的请求文本，不调用工作模型。用于核对英文译文与代码保留效果；排查后请关闭并保存。</small></span></label>
             </div>
-            <button id="clear-cache" type="button">清理本地译文</button>
+            <div class="cache-tools">
+              <label for="cache-session">本地会话缓存</label>
+              <div class="cache-actions">
+                <select id="cache-session" disabled><option value="">选择要清理的会话</option></select>
+                <button id="clear-session" type="button" disabled>清理所选</button>
+                <button id="clear-cache" type="button">清理全部</button>
+              </div>
+              <small id="cache-policy"></small>
+            </div>
           </div>
         </details>
       </section>

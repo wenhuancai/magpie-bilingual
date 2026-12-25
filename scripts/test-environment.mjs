@@ -12,6 +12,7 @@ export function testEnvironment(sandbox, port) {
     XDG_CACHE_HOME: join(sandbox, ".cache"),
     XDG_STATE_HOME: join(sandbox, ".local", "state"),
     XDG_DATA_HOME: join(sandbox, ".local", "share"),
+    MAGPIE_GATEWAY: "http://127.0.0.1:" + port,
     MAGPIE_ADDR: "127.0.0.1:" + port,
   };
 }

@@ -24,7 +24,7 @@ let server;
 try {
   const targetModels = { coding: "codex/test", "other-test": "other/test" };
   command("plugin", "add", resolve("."));
-  command("plugin", "options", resolve("."), JSON.stringify({ targetModels }));
+  command("plugin", "options", resolve("."), JSON.stringify({ targetModels, catalogPort: 0 }));
   await writeFile(join(env.XDG_CONFIG_HOME, "magpie", "plugin-auth.json"),
     JSON.stringify({ bilingual: { type: "api", key: "fixture-not-a-secret" } }), { mode: 0o600 });
   // Recent MAGPIE builds populate plugin model lists asynchronously in the running gateway.

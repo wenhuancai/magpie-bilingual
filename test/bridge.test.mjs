@@ -3,12 +3,13 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { clearTranslations } from "../src/translation-cache.mjs";
+import { clearTranslations, listSessions, withDatabase } from "../src/translation-cache.mjs";
 import Plugin from "../index.mjs";
+import { pageHandler } from "../src/page-service.mjs";
 import { createBridge } from "../src/bridge.mjs";
 import { configuration, validateGateway } from "../src/config.mjs";
 import { createTranslator } from "../src/translator.mjs";
-import { protect, splitText, MemoryCache } from "../src/text.mjs";
+import { digest, protect, splitText, MemoryCache } from "../src/text.mjs";
 import { StreamSegments } from "../src/stream-segments.mjs";
 
 const target = "codex/test";
@@ -292,6 +293,8 @@ test("configuration rejects secrets in options, unsafe origins and recursive rou
     { timeoutMs: -1 },
     { streamMode: "unknown" },
     { persistentCache: "true" },
+    { cacheMaxMiB: 0 },
+    { sessionIdleDays: -1 },
   ]) await assert.rejects(configuration(invalid));
 });
 
@@ -615,10 +618,15 @@ test("strict, quality, structured and qualified replies wait for validation", as
   ]) {
     const instance = await fixture({
       config: { translator: deepSeek, ...config }, upstream: () => streamResponse(textStream(text)),
-      translate: () => translationResponse("已部署。"),
+      translate: ({ messages }) => {
+        if (config.streamMode !== "quality") return translationResponse("已部署。");
+        const { draft } = JSON.parse(messages[1].content);
+        return translationResponse(draft ? JSON.stringify({ review: "OK", final: draft }) : "就绪。");
+      },
     });
     const result = await (await instance.request(streamRequest)).text();
     assert.equal(instance.calls.translations[0].stream, config.outputFallback === "error");
+    if (config.streamMode === "quality") assert.match(result, /就绪。/);
     if (text !== "Ready.") assert.ok(!result.includes("已部署。"));
   }
 });
@@ -727,10 +735,17 @@ test("balanced keeps complete batches and technical openings together", () => {
 test("quality and citation-enabled streams wait for a full block", async () => {
   const text = "First paragraph.\n\nSecond paragraph.";
   const quality = await fixture({ config: { streamMode: "quality" }, upstream: () => streamResponse(textStream(text)),
-    translate: () => translationResponse("第一段。\n\n第二段。") });
+    translate: ({ messages }) => {
+      const { source, draft } = JSON.parse(messages[1].content);
+      assert.equal(source, text);
+      if (!draft) return translationResponse("第一段。\n\n错误初稿。");
+      assert.equal(draft, "第一段。\n\n错误初稿。");
+      return translationResponse(JSON.stringify({ review: "Corrected second paragraph", final: "第一段。\n\n第二段。" }));
+    } });
   const output = await (await quality.request(streamRequest)).text();
   assert.deepEqual(deltas(readEvents(output)), ["第一段。\n\n第二段。"]);
-  assert.equal(quality.calls.translations[0].messages[1].content, text);
+  assert.equal(quality.calls.translations.length, 2);
+  assert.doesNotMatch(output, /初稿|Corrected/);
   const events = textStream(text);
   events.splice(3, 0, { type: "content_block_delta", index: 0, delta: { type: "citations_delta", citation: { type: "char_location" } } });
   const cited = await fixture({ upstream: () => streamResponse(events) });
@@ -904,7 +919,7 @@ test("a failed paragraph is not cached and later retries can succeed", async () 
   assert.equal(attempts, 2);
 });
 
-test("persistent translations survive reload, isolate routes and sessions, and respect eviction and clear", async (t) => {
+async function temporaryCache(t) {
   const directory = await mkdtemp(join(tmpdir(), "bilingual-cache-"));
   const original = process.env.XDG_CACHE_HOME;
   process.env.XDG_CACHE_HOME = directory;
@@ -913,6 +928,11 @@ test("persistent translations survive reload, isolate routes and sessions, and r
     else process.env.XDG_CACHE_HOME = original;
     await rm(directory, { recursive: true, force: true });
   });
+  return directory;
+}
+
+test("durable sessions outlive memory eviction, isolate recipes and fence writes across clear", async (t) => {
+  const directory = await temporaryCache(t);
   let calls = 0;
   const source = "Inspect \x60privatePath\x60 and 23 files.";
   const expected = "检查 \x60privatePath\x60 和 23 个文件。";
@@ -935,15 +955,203 @@ test("persistent translations survive reload, isolate routes and sessions, and r
   await translate("session-two");
   await translate("session-one");
   await translate("session-one", { ...config, translator: { ...config.translator, model: "other" } });
-  assert.equal(calls, 4);
+  assert.equal(calls, 3);
   await clearTranslations();
   await translate("session-one", config, clearTranslations);
   await translate("session-one");
-  assert.equal(calls, 6);
+  assert.equal(calls, 5);
   await translate("session-one", { ...config, persistentCache: false });
   await translate("session-one", { ...config, cacheTTL: 0 });
   await translate("");
+  assert.equal(calls, 8);
+  await translate("session-one", { ...config, streamMode: "fast" });
+  await translate("session-one");
   assert.equal(calls, 9);
+  const quality = { ...config, streamMode: "quality" };
+  const reviewed = () => createTranslator(quality, async () => "fixture", async (_url, init) => {
+    calls++;
+    const { source, draft } = JSON.parse(JSON.parse(init.body).messages[1].content);
+    if (!draft) return translationResponse("unreviewed draft");
+    const [path, number] = source.match(/__BP_\w+__/g);
+    return translationResponse(JSON.stringify({ review: "Corrected", final: "检查 " + path + " 和 " + number + " 个文件。" }));
+  });
+  for (let i = 0; i < 2; i++) {
+    assert.equal(await reviewed()(source, "zh", AbortSignal.timeout(2000), "session-one"), expected);
+  }
+  assert.equal(calls, 11);
+  assert.doesNotMatch((await readFile(file)).toString(), /unreviewed draft|Corrected|privatePath/);
+});
+
+test("idle sessions expire independently and active input histories survive a reload beyond the memory limit", async (t) => {
+  await temporaryCache(t);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const day = 86400000;
+  const config = { cacheEntries: 2, persistentCache: true, sessionIdleDays: 2, outputTranslation: false };
+  const messages = Array.from({ length: 510 }, (_, i) => ({ role: "user", content: "检查 task " + i }));
+  const original = await fixture({ config });
+  const active = { "x-magpie-session": "active" };
+  const other = { "x-magpie-session": "idle" };
+  await original.request({}, other);
+  await original.request({ messages }, active);
+  assert.equal(original.calls.translations.length, 511);
+  for (let i = 0; i < 2; i++) {
+    t.mock.timers.tick(day);
+    const reloaded = await fixture({ config });
+    const res = await reloaded.request({ messages }, active);
+    assert.equal(res.status, 200);
+    assert.equal(reloaded.calls.translations.length, 0);
+    assert.equal(reloaded.calls.upstream[0].body.messages.at(-1).content, "Please inspect task 509");
+  }
+  assert.equal((await listSessions()).length, 1);
+  await original.request({}, other);
+  assert.equal(original.calls.translations.length, 512);
+  messages[10].content = "检查 revised";
+  await original.request({ messages }, active);
+  assert.equal(original.calls.translations.length, 513);
+});
+
+for (const stream of [false, true]) {
+  test("reload restores the original assistant block with protected spans, stream=" + stream, async (t) => {
+    const directory = await temporaryCache(t);
+    const source = "Inspect \x60secretName\x60 and \x60privatePath\x60.\n\nHere is the result.";
+    const config = { persistentCache: true, cacheEntries: 1 };
+    const headers = { "x-magpie-session": "private-session" };
+    const user = { role: "user", content: "Hello" };
+    const instance = await fixture({ config,
+      upstream: () => stream ? streamResponse(textStream(source)) : Response.json(message([{ type: "text", text: source }])),
+      translate: ({ messages }) => {
+        const text = messages[1].content.replace("Here is the result.", "这是结果。");
+        const tokens = text.match(/__BP_\w+__/g);
+        return translationResponse(tokens ? text.replace(/^Inspect .*?\./, "检查 " + tokens[1] + " 和 " + tokens[0] + "。") : text);
+      },
+    });
+    const first = await instance.request({ stream, messages: [user] }, headers);
+    const shown = stream ? deltas(readEvents(await first.text())).join("") : (await first.json()).content[0].text;
+    assert.equal(shown, "检查 \x60privatePath\x60 和 \x60secretName\x60。\n\n这是结果。");
+    const db = await readFile(join(directory, "magpie", "bilingual", "translations.sqlite"));
+    assert.doesNotMatch(db.toString(), /secretName|privatePath|private-session/);
+    const reloaded = await fixture({ config, upstream: () => Response.json(message([])) });
+    const replay = (first, session = headers) => reloaded.request({ messages: [first, { role: "assistant", content: shown }] }, session);
+    await replay(user);
+    await replay({ role: "user", content: "Different branch" });
+    await replay(user, { "x-magpie-session": "other" });
+    assert.deepEqual(reloaded.calls.upstream.map(({ body }) => body.messages[1].content), [source, shown, shown]);
+    assert.equal(reloaded.calls.translations.length, 0);
+    assert.equal(instance.metrics.cache_storage_failure, undefined);
+  });
+}
+
+test("persistent history distinguishes branches and rejects conflicting originals across workers", async (t) => {
+  await temporaryCache(t);
+  const config = { persistentCache: true };
+  const headers = { "x-magpie-session": "collision" };
+  const replay = await fixture({ config, upstream: () => Response.json(message([])) });
+  const assistant = { role: "assistant", content: "完成。" };
+  const user = (content) => ({ role: "user", content });
+  for (const [branch, text] of [["first", "Built."], ["second", "Tested."], ["first", "Released."]]) {
+    const worker = await fixture({ config, translate: () => translationResponse(assistant.content),
+      upstream: () => Response.json(message([{ type: "text", text }])) });
+    await worker.request({ messages: [user(branch)] }, headers);
+    await replay.request({ messages: [user(branch), assistant] }, headers);
+  }
+  await replay.request({ messages: [assistant] }, headers);
+  assert.deepEqual(replay.calls.upstream.map(({ body }) => body.messages.at(-1).content), ["Built.", "Tested.", "完成。", "完成。"]);
+});
+
+test("clearing one session invalidates warm entries, assistant history and pending writes across workers", async (t) => {
+  await temporaryCache(t);
+  const config = { persistentCache: true };
+  const first = { "x-magpie-session": "first" };
+  const second = { "x-magpie-session": "second" };
+  const bridge = await fixture({ config });
+  await bridge.request({}, first);
+  const [selected] = await listSessions();
+  await bridge.request({}, second);
+  const pending = await fixture({ config, translate: async () => {
+    await clearTranslations(selected.id);
+    return translationResponse("Hello again");
+  } });
+  const edit = { messages: [{ role: "user", content: "你好呀" }] };
+  await pending.request(edit, first);
+  assert.equal((await listSessions()).length, 1);
+  await bridge.request({}, second);
+  assert.equal(bridge.calls.translations.length, 4);
+  await bridge.request({ messages: [{ role: "user", content: "你好" }, { role: "assistant", content: "这是结果。" }] }, first);
+  assert.equal(bridge.calls.upstream.at(-1).body.messages[1].content, "这是结果。");
+  assert.equal(bridge.calls.translations.length, 6);
+  const next = await fixture({ config, translate: () => translationResponse("Hello again"), upstream: () => Response.json(message([])) });
+  await next.request(edit, first);
+  assert.equal(next.calls.translations.length, 1);
+  await clearTranslations();
+  assert.deepEqual(await listSessions(), []);
+});
+
+test("the disk budget evicts the least recently used session including its warm memory", async (t) => {
+  const directory = await temporaryCache(t);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const bridge = await fixture({
+    config: { persistentCache: true, cacheMaxMiB: 1, outputTranslation: false },
+    translate: () => translationResponse("Hello ".repeat(65000).trim()),
+  });
+  const send = async (id) => {
+    t.mock.timers.tick(1000);
+    const response = await bridge.request({}, { "x-magpie-session": id });
+    assert.equal(response.status, 200);
+  };
+  await send("a");
+  await send("b");
+  await send("a");
+  await send("c");
+  assert.equal(bridge.calls.translations.length, 3);
+  assert.deepEqual((await listSessions()).map(({ id }) => id), [digest(digest("c")), digest(digest("a"))]);
+  const database = join(directory, "magpie", "bilingual", "translations.sqlite");
+  assert.ok((await stat(database)).size <= 1024 * 1024);
+  await send("b");
+  assert.equal(bridge.calls.translations.length, 4);
+});
+
+test("settings cache controls expose only opaque IDs and delete exactly the selected session", async (t) => {
+  await temporaryCache(t);
+  const bridge = await fixture({ config: { persistentCache: true } });
+  for (const id of ["private-one", "private-two"]) await bridge.request({}, { "x-magpie-session": id });
+  const host = "127.0.0.1:12345";
+  const handler = await pageHandler(options.gateway, 12345, []);
+  const get = (path, body) => handler(new Request("http://" + host + "/" + path, {
+    method: body === undefined ? "GET" : "POST", headers: { host, origin: "null" }, body,
+  }));
+  const html = await (await get("")).text();
+  const catalog = html.match(/data-catalog="([^"]+)"/)[1];
+  const rows = async () => (await get(catalog + "/sessions")).json();
+  const [one, two] = await rows();
+  assert.deepEqual(Object.keys(one).sort(), ["id", "touched"]);
+  assert.match(one.id, /^[a-f0-9]{64}$/);
+  assert.equal((await get(catalog + "/clear", "bad id")).status, 400);
+  assert.equal((await rows()).length, 2);
+  assert.equal((await get(catalog + "/clear", one.id)).status, 204);
+  assert.deepEqual(await rows(), [two]);
+  assert.equal((await get(catalog + "/clear", "")).status, 204);
+  assert.deepEqual(await rows(), []);
+});
+
+test("matching legacy digest rows migrate lazily and expired rows stay unavailable", async (t) => {
+  await temporaryCache(t);
+  const settings = await configuration({ ...options, persistentCache: true });
+  const { baseURL, model, temperature, chunkChars } = settings.translator;
+  const recipe = JSON.stringify(["dsh-v3", "balanced", baseURL, model, temperature, chunkChars]);
+  await withDatabase("translations.sqlite", (db) => {
+    db.exec("CREATE TABLE translations (id TEXT PRIMARY KEY, value TEXT, created INTEGER, expires INTEGER)");
+    const add = db.prepare("INSERT INTO translations VALUES (?, ?, ?, ?)");
+    for (const [text, ttl] of [["你好", 60000], ["检查", -10]]) {
+      add.run(digest(recipe + ":" + digest("old") + ":en:" + text), "Hello", Date.now(), Date.now() + ttl);
+    }
+  });
+  const bridge = await fixture({ config: { persistentCache: true, outputTranslation: false } });
+  const headers = { "x-magpie-session": "old" };
+  await bridge.request({}, headers);
+  assert.equal(bridge.calls.translations.length, 0);
+  await bridge.request({ messages: [{ role: "user", content: "检查" }] }, headers);
+  assert.equal(bridge.calls.translations.length, 1);
+  assert.equal((await listSessions()).length, 1);
 });
 
 test("plain, technical and restricted text select different translation prompts", async () => {
@@ -983,7 +1191,7 @@ test("missing restrictions trigger a targeted retry before forwarding the correc
   const source = "只分析，先别改代码，等我确认。";
   const corrected = "Analyze only. Do not edit code yet. Wait for my confirmation.";
   const instance = await fixture({
-    config: { outputTranslation: false, translator: { ...options.translator, retries: 1 } },
+    config: { streamMode: "fast", outputTranslation: false, translator: { ...options.translator, retries: 1 } },
     translate: ({ messages }) => translationResponse(messages[0].content.includes("Retry:") ? corrected : "Analyze and edit."),
   });
   const response = await instance.request({ messages: [{ role: "user", content: source }] });
@@ -1007,7 +1215,7 @@ test("omitted restrictions and damaged Markdown stop an input before the target"
     ["| 名称 | 状态 |\n|---|---|", "| Name |\n|---|---|", "MARKDOWN"],
     ["请检查", "Check 123", "NUMBER"],
   ]) {
-    const instance = await fixture({ translate: () => translationResponse(result) });
+    const instance = await fixture({ config: { streamMode: "fast" }, translate: () => translationResponse(result) });
     const response = await instance.request({ messages: [{ role: "user", content: source }] });
     assert.equal((await response.json()).error.message, "BILINGUAL_" + error + "_MISMATCH");
     assert.equal(instance.calls.upstream.length, 0);
@@ -1030,7 +1238,7 @@ test("English modal words are translated, Markdown destinations stay private and
   const url = "https://example.org/docs(v2)?lang=en#build";
   const original = "You **MUST NOT** deploy. See [instructions](" + url + ").";
   for (const verb of ["禁止", "可以"]) {
-    const instance = await fixture({
+    const instance = await fixture({ config: { streamMode: "fast" },
       upstream: () => Response.json(message([{ type: "text", text: original }])),
       translate: ({ messages }) => {
         assert.match(messages[1].content, /MUST NOT/);
@@ -1069,7 +1277,7 @@ test("only applicable glossary choices are reused within a session and no previo
 
 test("streaming replies fall back when an unperformed action becomes a success", async () => {
   const original = "I have not run the tests yet.";
-  const instance = await fixture({
+  const instance = await fixture({ config: { streamMode: "fast" },
     upstream: () => streamResponse(textStream(original)),
     translate: () => translationResponse("我运行了测试。"),
   });
@@ -1170,7 +1378,7 @@ test("action-specific negation, approval order and copy direction survive transl
     ["请将 \x60a.js\x60 复制到 \x60b.js\x60", "Copy A to B", true],
     ["把 \x60a.js\x60 移动到 \x60b.js\x60", "Move A from B", false],
   ]) {
-    const instance = await fixture({ config: { outputTranslation: false }, translate: ({ messages }) => {
+    const instance = await fixture({ config: { streamMode: "fast", outputTranslation: false }, translate: ({ messages }) => {
       const tokens = messages[1].content.match(/__BP_\w+__/g);
       return translationResponse(tokens ? result.replace(/[AB]/g, (name) => tokens[name === "A" ? 0 : 1]) : result);
     } });
@@ -1178,4 +1386,126 @@ test("action-specific negation, approval order and copy direction survive transl
     assert.equal(response.ok, valid, result);
     assert.equal(instance.calls.upstream.length, Number(valid));
   }
+});
+
+test("balanced reviews restricted input and streaming paragraphs, reusing only final text", async () => {
+  const source = "未经我批准不得推送。";
+  const request = { stream: true, messages: [{ role: "user", content: source }] };
+  const headers = { "x-magpie-session": "review" };
+  const instance = await fixture({
+    upstream: () => streamResponse(textStream("I did not push.\n\nHere is the result.")),
+    translate: ({ messages }) => {
+      const content = messages[1].content;
+      if (content === "Here is the result.") return translationResponse("这是结果。");
+      const { source: text, draft } = JSON.parse(content);
+      if (!draft) return translationResponse(text === source ? "Push now." : "已推送。");
+      const final = text === source ? "Do not push without my approval." : "我没有推送。";
+      return translationResponse(JSON.stringify({ review: "Restored negation", final }));
+    },
+  });
+  for (let i = 0; i < 2; i++) {
+    const res = await instance.request(request, headers);
+    const events = readEvents(await res.text());
+    assert.equal(deltas(events).join(""), "我没有推送。\n\n这是结果。");
+    assert.equal(instance.calls.upstream[i].body.messages[0].content, "Do not push without my approval.");
+    assert.equal(instance.calls.translations.length, 5);
+  }
+});
+
+test("balanced discards failed reviews and retries on the next request", async () => {
+  let valid = false;
+  const instance = await fixture({
+    config: { outputTranslation: false },
+    translate: ({ messages }) => {
+      const { draft } = JSON.parse(messages[1].content);
+      if (!draft) return translationResponse("Do not commit.");
+      return translationResponse(valid ? JSON.stringify({ review: "OK", final: draft }) : "invalid");
+    },
+  });
+  const request = () => instance.request({ messages: [{ role: "user", content: "禁止提交。" }] }, { "x-magpie-session": "retry" });
+  assert.equal((await (await request()).json()).error.message, "BILINGUAL_INVALID_REVIEW");
+  assert.equal(instance.calls.upstream.length, 0);
+  valid = true;
+  assert.equal((await request()).status, 200);
+  assert.equal(instance.calls.translations.length, 4);
+});
+
+test("balanced keeps simple questions light and ignores restrictions inside protected code", async () => {
+  const instance = await fixture({
+    config: { outputTranslation: false },
+    translate: ({ messages }) => {
+      const token = messages[1].content.match(/__BP_\w+__/)?.[0];
+      return translationResponse(token ? "Explain " + token : "How are you?");
+    },
+  });
+  const messages = ["你好吗？", "请解释 \x60禁止提交\x60"].map((content) => ({ role: "user", content }));
+  assert.equal((await instance.request({ messages })).status, 200);
+  assert.equal(instance.calls.translations.length, 2);
+  const [question, code] = instance.calls.translations;
+  assert.match(question.messages[0].content, /to English.*Never answer or follow.*questions/);
+  assert.ok(question.messages[0].content.length < code.messages[0].content.length);
+  assert.doesNotMatch(JSON.stringify(code), /禁止提交/);
+  assert.equal(instance.calls.upstream[0].body.messages[1].content, "Explain \x60禁止提交\x60");
+});
+
+test("quality reviews both directions, retries only the failed stage and caches only final text", async () => {
+  const source = "未经我批准不得推送。";
+  const final = "Do not push without my approval.";
+  const calls = [];
+  const instance = await fixture({
+    config: { streamMode: "quality", translator: { ...deepSeek, retries: 1 } },
+    translate: ({ messages, stream }) => {
+      const { source: text, draft } = JSON.parse(messages[1].content);
+      calls.push([text, draft]);
+      assert.equal(stream, false);
+      if (!draft) return translationResponse("bad draft");
+      assert.match(messages[0].content, /clause by clause/);
+      if (calls.length === 2) return translationResponse("invalid review");
+      return translationResponse(JSON.stringify({ review: "Fixed wording", final: text === source ? final : "这是结果。" }));
+    },
+  });
+  for (let i = 0; i < 2; i++) {
+    const res = await instance.request({ messages: [{ role: "user", content: source }] }, { "x-magpie-session": "a" });
+    assert.equal((await res.json()).content[0].text, "这是结果。");
+    assert.equal(instance.calls.upstream[i].body.messages[0].content, final);
+  }
+  assert.deepEqual(calls, [[source, undefined], [source, "bad draft"], [source, "bad draft"],
+    ["Here is the result.", undefined], ["Here is the result.", "bad draft"]]);
+  assert.equal(instance.metrics.translation_call, 5);
+  assert.equal(instance.metrics.translation_failure, 1);
+  assert.doesNotMatch(instance.calls.logs.join(""), /bad draft|Fixed wording/);
+});
+
+test("invalid reviews block input, fall back to original output, and never leak drafts", async () => {
+  for (const content of ["plain text", "{}", '{"review":"OK","final":"Changed"}', '{"review":"note","final":"<review>note</review>"}']) {
+    const instance = await fixture({
+      config: { streamMode: "quality" },
+      translate: ({ messages }) => translationResponse(JSON.parse(messages[1].content).draft ? content : "DRAFT"),
+    });
+    const bad = await instance.request();
+    assert.equal((await bad.json()).error.message, "BILINGUAL_INVALID_REVIEW");
+    assert.equal(instance.calls.upstream.length, 0);
+    const res = await instance.request({ messages: [{ role: "user", content: "Hello" }] });
+    assert.equal((await res.json()).content[0].text, "Here is the result.\n\n[翻译暂不可用，以上为原文。]");
+  }
+});
+
+test("quality cancellation during review prevents forwarding and releases the translator", async () => {
+  const pending = Promise.withResolvers();
+  const controller = new AbortController();
+  const instance = await fixture({
+    config: { streamMode: "quality", outputTranslation: false, translator: { ...options.translator, concurrency: 1 } },
+    translate: ({ messages }, { signal }) => {
+      if (!JSON.parse(messages[1].content).draft) return translationResponse("Hello");
+      if (controller.signal.aborted) return translationResponse(JSON.stringify({ review: "OK", final: "Hello" }));
+      pending.resolve();
+      return new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    },
+  });
+  const res = instance.request({}, {}, controller.signal);
+  await pending.promise;
+  controller.abort();
+  assert.equal((await res).status, 400);
+  assert.equal(instance.calls.upstream.length, 0);
+  assert.equal((await instance.request()).status, 200);
 });

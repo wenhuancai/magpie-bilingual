@@ -1,13 +1,18 @@
 import { createBridge } from "./src/bridge.mjs";
 import { configuration } from "./src/config.mjs";
+import { proxyModels } from "./src/catalog.mjs";
+import { startPageService } from "./src/page-service.mjs";
 
-export default async function BilingualBridge(_input, options = {}) {
+export default async function BilingualBridge(input, options = {}) {
   const settings = await configuration(options);
-  const models = Object.fromEntries(Object.keys(settings.targetModels).map((alias) => [alias, {
-    name: `双语翻译代理 · ${alias}`,
-    tool_call: true,
-    modalities: { input: ["text", "image"] },
-  }]));
+  const models = await proxyModels(settings.targetModels, settings.formerAliases);
+  if (input?.project?.id === "magpie" && typeof Bun !== "undefined") {
+    try {
+      await startPageService(settings.gateway, options.catalogPort, Object.keys(models));
+    } catch {
+      console.warn("BILINGUAL_PAGE_SERVICE_UNAVAILABLE");
+    }
+  }
   return {
     config: async (config) => {
       config.provider ??= {};

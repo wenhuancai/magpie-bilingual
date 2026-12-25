@@ -12,7 +12,7 @@ const BLOCK_RULES = [
   // Declarations and assignments
   /(?:^|\n)[ \t]*(?:(?:const|let|var|import|function|class|def|from|return|throw)\s+[^\n]+|[A-Za-z_]\w*\s*=\s*[^\n]+)/g,
   // Indented code lines, control-flow headers, comments, and call lines
-  /(?:^|\n)(?:[ \t]{4,}\S[^\n]*|[ \t]*(?:(?:if|for|while|switch|catch|with)\s*\([^\n]*|(?:if|for|while|elif|else|try|except|finally)\b[^\n]*:|(?:async\s+)?(?:function|def|class|public|private|protected|interface|struct|enum|fn|func)\b[^\n]*|(?:\/\/|\/\*|\* |# |[{};])[^\n]*|[\w$.]+\s*\([^\n]*))/g,
+  /(?:^|\n)(?:[ \t]{4,}\S[^\n]*|[ \t]*(?:(?:if|for|while|switch|catch|with)\s*\([^\n]*|(?:if|for|while|elif|else|try|except|finally)\b[^\n]*:|(?:async\s+)?(?:function|def|class|public|private|protected|interface|struct|enum|fn|func)\b[^\n]*|(?:\/\/|\/\*|[{};])[^\n]*|[\w$.]+\s*\([^\n]*))/g,
 ];
 
 const CALL_EXPRESSION_RULE = /\b(?:[A-Za-z_$][\w$]*\.)*[A-Za-z_$][\w$]*\s*\((?:[^()"'`\n]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)*\)/g;
@@ -76,6 +76,10 @@ export function splitText(text, limit) {
   let remaining = text;
   while (remaining.length > limit) {
     let boundary = remaining.lastIndexOf("\n", limit);
+    if (boundary < limit / 2) {
+      const sentence = remaining.slice(0, limit).match(/^.*(?:[。！？]|[.!?](?=\s))/s)?.[0];
+      if (sentence && sentence.length >= limit / 2) boundary = sentence.length - 1;
+    }
     if (boundary < limit / 2) boundary = remaining.lastIndexOf(" ", limit);
     if (boundary < limit / 2) boundary = limit;
     else boundary += 1;

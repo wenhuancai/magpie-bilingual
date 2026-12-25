@@ -5,8 +5,8 @@ import { join } from "node:path";
 const DEFAULT_GATEWAY = "http://127.0.0.1:3425";
 const DEFAULT_TRANSLATOR_ORIGIN = "https://api.deepseek.com";
 const ALIAS_PATTERN = /^[a-zA-Z0-9][\w.-]*$/;
-const TARGET_PATTERN = /^[^/\s]+\/[^/\s]+$/;
-const VIRTUAL_PROVIDER_PATTERN = /^(bilingual|group)\//i;
+const TARGET_PATTERN = /^[^/\s]+(?:\/[^/\s]+)+$/;
+const VIRTUAL_PROVIDER_PATTERN = /^(bilingual|group|auto)\//i;
 
 export function validateGateway(url = DEFAULT_GATEWAY) {
   const parsed = new URL(url);
@@ -20,11 +20,13 @@ export function validateGateway(url = DEFAULT_GATEWAY) {
 
 export async function discoverGateway() {
   if (process.env.MAGPIE_GATEWAY) return validateGateway(process.env.MAGPIE_GATEWAY);
-  try {
-    const statePath = join(homedir(), ".local", "state", "magpie", "gateway.json");
-    const state = JSON.parse(await readFile(statePath, "utf8"));
-    if (typeof state.addr === "string" && state.addr) return validateGateway(`http://${state.addr}`);
-  } catch {}
+  for (const root of [process.env.XDG_CONFIG_HOME || join(homedir(), ".config"),
+    process.env.XDG_STATE_HOME || join(homedir(), ".local", "state")]) {
+    try {
+      const state = JSON.parse(await readFile(join(root, "magpie", "gateway.json"), "utf8"));
+      if (typeof state.addr === "string" && state.addr) return validateGateway(`http://${state.addr}`);
+    } catch {}
+  }
   return DEFAULT_GATEWAY;
 }
 
@@ -60,6 +62,11 @@ export async function configuration(options = {}) {
     }
   }
 
+  // Only accept historical IDs for a target that is still selected.
+  const selected = new Set(Object.values(targetModels));
+  const formerAliases = Object.fromEntries(Object.entries(options.formerAliases ?? {})
+    .filter(([alias, target]) => ALIAS_PATTERN.test(alias) && selected.has(target) && !Object.hasOwn(targetModels, alias)));
+
   for (const key of ["enable", "inputTranslation", "outputTranslation", "translateSystem", "previewInput"]) {
     if (options[key] !== undefined && typeof options[key] !== "boolean") throw new Error("BILINGUAL_INVALID_CONFIG");
   }
@@ -75,7 +82,7 @@ export async function configuration(options = {}) {
     outputTranslation: options.outputTranslation ?? true,
     translateSystem: options.translateSystem ?? false,
     previewInput: options.previewInput ?? false,
-    targetModels,
+    targetModels, formerAliases,
     gateway: validateGateway(options.gateway ?? await discoverGateway()),
     timeoutMs: integer(options.timeoutMs, 120000, 100, 600000),
     maxTextChars: integer(options.maxTextChars, 100000, 100, 1000000),

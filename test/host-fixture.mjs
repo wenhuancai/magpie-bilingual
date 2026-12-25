@@ -2,7 +2,7 @@ import Plugin from "../index.mjs";
 import { createBridge } from "../src/bridge.mjs";
 
 export default async function HostFixture(input, options) {
-  const hooks = await Plugin(input, options);
+  const hooks = await Plugin(input, { ...options, catalogPort: 0 });
   hooks.auth.loader = async () => {
     const bridge = await createBridge(options, async () => "fixture-not-a-secret", {
       fetcher: async (url, init) => {

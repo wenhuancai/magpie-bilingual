@@ -5,13 +5,16 @@ import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { createServer } from "node:net";
-import { discoverGateway, inspectGateway } from "../src/probe.mjs";
+import { discoverGateway } from "../src/config.mjs";
+import { loadCatalog } from "../src/catalog.mjs";
 
 const target = process.argv[2];
 if (!target) throw new Error("Pass an enabled native model ID as the argument.");
 const gateway = await discoverGateway();
-const catalog = await inspectGateway(gateway);
-if (!catalog.nativeModels.includes(target)) throw new Error("P0_TARGET_NOT_ENABLED");
+const catalog = await loadCatalog(gateway);
+if (!catalog.live || !catalog.models.some((model) => model.enabled && model.target === target)) {
+  throw new Error("P0_TARGET_NOT_ENABLED");
+}
 const socket = createServer();
 socket.listen(0, "127.0.0.1");
 await once(socket, "listening");
@@ -36,24 +39,24 @@ try {
   await writeFile(join(configDirectory, "plugin-auth.json"),
     JSON.stringify({ bilingual: { type: "api", key: "fixture-not-a-secret" },
       "p0-native": { type: "api", key: "fixture-not-a-secret" } }), { mode: 0o600 });
-  const listing = spawnSync(binary, ["plugin", "--json"], { env, encoding: "utf8", timeout: 45000 });
-  if (listing.status !== 0) throw new Error("P0_HOST_LOAD_FAILED");
-  const providers = JSON.parse(listing.stdout).providers;
-  if (!["bilingual", "p0-native"].every((id) => providers?.some((provider) => provider.id === id && provider.signedIn))) {
-    throw new Error("P0_HOST_ACCOUNT_MISSING");
-  }
   server = spawn(binary, ["serve"], { env, stdio: "ignore" });
-  server.on("error", () => {});
+  await once(server, "spawn");
   let ready = false;
-  for (let attempt = 0; attempt < 100; attempt++) {
+  for (let attempt = 0; attempt < 50; attempt++) {
     if (server.exitCode !== null) throw new Error("P0_ISOLATED_GATEWAY_EXITED");
-    try {
-      const response = await fetch(`http://127.0.0.1:${port}/api/hello`, { signal: AbortSignal.timeout(500) });
-      if (response.ok) { ready = true; break; }
-    } catch {}
-    await delay(100);
+    await delay(250);
+    const listing = spawnSync(binary, ["plugin", "--json"], { env, encoding: "utf8", timeout: 45000 });
+    if (listing.status !== 0) throw new Error("P0_HOST_LOAD_FAILED");
+    const { providers } = JSON.parse(listing.stdout);
+    ready = ["bilingual", "p0-native"].every((id) => providers?.some((provider) =>
+      provider.id === id && provider.signedIn && provider.models?.some((model) => model.id === "test")));
+    if (ready) break;
   }
   if (!ready) throw new Error("P0_ISOLATED_GATEWAY_NOT_READY");
+  for (const provider of ["bilingual", "p0-native"]) {
+    const result = spawnSync(binary, ["provider", "models", provider, "+test"], { env, encoding: "utf8", timeout: 15000 });
+    if (result.status !== 0) throw new Error("P0_HOST_ENABLE_FAILED: " + provider);
+  }
   for (const stream of [false, true]) {
     const response = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
       method: "POST",
@@ -106,7 +109,7 @@ try {
   console.log(JSON.stringify({ stage: "isolated-host-tool-result", status: continuation.status, loopComplete }));
   if (!loopComplete) throw new Error("P0_LIVE_TOOL_RESULT_FAILED");
 } finally {
-  if (server && server.exitCode === null) {
+  if (server?.pid && server.exitCode === null) {
     const exited = once(server, "exit");
     server.kill("SIGTERM");
     await Promise.race([exited, delay(2000)]);

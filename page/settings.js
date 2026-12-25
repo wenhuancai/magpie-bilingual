@@ -1,7 +1,7 @@
 export function providerChoices(value) {
   const entries = Array.isArray(value) ? value : value?.providers ?? value?.data ?? [];
   return entries.filter((entry) => entry && typeof entry.id === "string"
-    && entry.id !== "bilingual" && entry.id !== "group").map(({ id, name }) => ({ id, name: name || id }));
+    && !/^(bilingual|group|auto)$/i.test(entry.id)).map(({ id, name }) => ({ id, name: name || id }));
 }
 
 export function splitTarget(target) {
@@ -21,23 +21,33 @@ export function resolveModelInput(provider, model, knownProviders = []) {
   if (slash <= 0 || slash === cleanModel.length - 1) return { provider: cleanProvider, model: cleanModel };
   const prefix = cleanModel.slice(0, slash);
   const rest = cleanModel.slice(slash + 1);
-  if (/\s|\//.test(rest)) return { provider: cleanProvider, model: cleanModel };
+  if (/\s|^\/|\/\//.test(rest)) return { provider: cleanProvider, model: cleanModel };
   if (prefix === cleanProvider || knownProviders.includes(prefix)) {
     return { provider: prefix, model: rest };
   }
   return { provider: cleanProvider, model: cleanModel };
 }
 
-export function makeOptions(current, form) {
+export function routeAlias(target, targets) {
+  const { provider, model } = splitTarget(target);
+  const sanitize = (id) => id.replace(/[^a-zA-Z0-9_.-]+/g, "-").replace(/^[^a-zA-Z0-9]+/, "");
+  const base = sanitize(model) || "model";
+  const used = new Set(Object.keys(targets).map((alias) => alias.toLowerCase()));
+  if (!used.has(base.toLowerCase())) return base;
+  const qualified = (sanitize(provider) || "provider") + "-" + base;
+  let alias = qualified;
+  for (let i = 2; used.has(alias.toLowerCase()); i++) alias = qualified + "-" + i;
+  return alias;
+}
+
+export function manualRoute(form) {
   const alias = form.alias.trim();
   const provider = form.provider.trim();
   const model = form.model.trim();
-  const baseURL = normalizeBaseURL(form.baseURL);
-  const translatorModel = form.translatorModel.trim();
   if (!/^[A-Za-z0-9][\w.-]*$/.test(alias)) {
     throw new Error("模型别名需以字母或数字开头，仅限字母、数字、点、下划线或短横线。");
   }
-  if (!/^[a-zA-Z0-9][\w.-]*$/.test(provider) || ["bilingual", "group"].includes(provider.toLowerCase())) {
+  if (!/^[a-zA-Z0-9][\w.-]*$/.test(provider) || ["bilingual", "group", "auto"].includes(provider.toLowerCase())) {
     throw new Error("请选择有效的工作模型供应商（不可选择双语翻译代理自身或分组路由）。");
   }
   if (!model) {
@@ -46,9 +56,16 @@ export function makeOptions(current, form) {
   if (/^bilingual\//i.test(model)) {
     throw new Error("请填写上游工作模型的 ID，而非 bilingual/ 虚拟别名。");
   }
-  if (/\s|\//.test(model)) {
-    throw new Error("模型 ID 请勿包含空格或「供应商/」前缀（例如填 gpt-5.4）。");
+  if (!/^[^/\s]+(?:\/[^/\s]+)*$/.test(model)) {
+    throw new Error("模型 ID 不能包含空格或空路径段。");
   }
+  return { [alias]: provider + "/" + model };
+}
+
+export function makeOptions(current, form) {
+  const targetModels = form.targetModels ?? { ...current.targetModels, ...manualRoute(form) };
+  const baseURL = normalizeBaseURL(form.baseURL);
+  const translatorModel = form.translatorModel.trim();
   let parsed;
   try { parsed = new URL(baseURL); } catch { throw new Error("请填写有效的翻译服务接口地址（以 https:// 开头）。"); }
   if (parsed.protocol !== "https:") {
@@ -58,13 +75,17 @@ export function makeOptions(current, form) {
     throw new Error("接口地址仅填基础路径（如 https://api.deepseek.com），请勿包含账号密码、? 参数或 # 锚点。");
   }
   if (!translatorModel) {
-    throw new Error("请填写翻译模型名称（例如 deepseek-chat）。");
+    throw new Error("请填写翻译模型名称（例如 deepseek-flash）。");
   }
   const translator = { ...current.translator, baseURL, model: translatorModel,
     trustedOrigins: [parsed.origin] };
+  const selected = new Set(Object.values(targetModels));
+  const formerAliases = Object.fromEntries(Object.entries(current.formerAliases ?? {})
+    .filter(([alias, target]) => selected.has(target) && !Object.hasOwn(targetModels, alias)));
   return {
     ...current,
-    targetModels: { ...current.targetModels, [alias]: `${provider}/${model}` },
+    ...(current.formerAliases && { formerAliases }),
+    targetModels,
     translator,
     enable: form.enable,
     previewInput: form.previewInput ?? false,

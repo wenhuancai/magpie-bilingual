@@ -482,3 +482,37 @@ test("provider declares Anthropic model and isolated fetch, and validates loopba
   }
   assert.equal(validateGateway("http://[::1]:3425"), "http://[::1]:3425");
 });
+
+test("DeepSeek Flash translates Markdown prose and skips chunks without source-language text", async () => {
+  const config = await configuration({ translator: { model: "deepseek-flash", chunkChars: 100, retries: 0 } });
+  const calls = [];
+  const translate = createTranslator(config, async () => "test", async (url, init) => {
+    const body = JSON.parse(init.body);
+    calls.push({ url, body });
+    const content = body.messages[1].content.replace("标题", "Heading").replace("检查", "Check");
+    return Response.json({ choices: [{ message: { content } }] });
+  });
+  const prefix = "Already in English. ".repeat(5) + "\n";
+  const result = await translate(prefix + "# 标题\n* 检查 `git status`", "en", AbortSignal.timeout(1000));
+  assert.equal(result, prefix + "# Heading\n* Check `git status`");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "https://api.deepseek.com/chat/completions");
+  assert.deepEqual(calls[0].body.thinking, { type: "disabled" });
+  assert.doesNotMatch(calls[0].body.messages[1].content, /git status|Already/);
+  const first = "检查".repeat(32) + "。";
+  assert.equal(splitText(first + "继续".repeat(32), 100)[0], first);
+});
+
+test("legacy client IDs only route to selected targets and are never listed twice", async () => {
+  const config = { targetModels: { test: target }, formerAliases: { coding: target, retired: "other/old" } };
+  const hooks = await Plugin({}, config);
+  const host = {};
+  await hooks.config(host);
+  assert.deepEqual(Object.keys(host.provider.bilingual.models), ["test"]);
+  assert.deepEqual(host.provider.bilingual.models.test.former, ["coding"]);
+  const instance = await fixture({ config });
+  assert.equal((await instance.request({ model: "bilingual/coding" })).status, 200);
+  assert.equal(instance.calls.upstream[0].body.model, target);
+  assert.equal((await instance.request({ model: "retired" })).status, 400);
+  assert.equal(instance.calls.upstream.length, 1);
+});

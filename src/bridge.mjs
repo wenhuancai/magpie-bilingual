@@ -16,6 +16,7 @@ const failure = (code, status = 400) => Response.json({
 
 export async function createBridge(options, getKey, { fetcher = fetch, logger = console.warn } = {}) {
   const config = await configuration(options);
+  const routes = new Map(Object.entries({ ...config.formerAliases, ...config.targetModels }));
   const history = new MemoryCache(config.cacheTTL, config.cacheEntries);
   const active = new Set();
   const metrics = {};
@@ -49,7 +50,7 @@ export async function createBridge(options, getKey, { fetcher = fetch, logger = 
       const body = JSON.parse(await readLimited(request, config.maxBodyBytes, signal));
       if (!body || typeof body.model !== "string" || !Array.isArray(body.messages)) return failure("BILINGUAL_INVALID_REQUEST");
       const alias = body.model.replace(/^bilingual\//, "");
-      const target = Object.hasOwn(config.targetModels, alias) ? config.targetModels[alias] : undefined;
+      const target = routes.get(alias);
       if (!target) return failure("BILINGUAL_UNKNOWN_MODEL");
       if (config.previewInput && path.endsWith("/count_tokens")) {
         return Response.json({ input_tokens: 0 }, { headers: { "cache-control": "no-store" } });

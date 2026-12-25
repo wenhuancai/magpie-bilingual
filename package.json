@@ -19,7 +19,8 @@
     "maxConcurrency": 4,
     "page": {
       "title": "双语桥接",
-      "file": "page/index.html",
+      "file": "page/boot.html",
+      "service": { "port": 34827, "option": "catalogPort" },
       "icon": "page/icon.svg",
       "titles": { "zh": "双语桥接" }
     },

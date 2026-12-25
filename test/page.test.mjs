@@ -3,16 +3,19 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import {
   providerChoices,
+  routeAlias,
   splitTarget,
   normalizeBaseURL,
   resolveModelInput,
   makeOptions,
 } from "../page/settings.js";
+import { modelCatalog } from "../src/catalog.mjs";
 import { configuration } from "../src/config.mjs";
 
 test("settings page is declared with a scoped read permission", async () => {
   const packageInfo = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
-  assert.equal(packageInfo.magpie.page.file, "page/index.html");
+  assert.equal(packageInfo.magpie.page.file, "page/boot.html");
+  assert.equal(packageInfo.magpie.page.service.option, "catalogPort");
   assert.equal(packageInfo.magpie.page.icon, "page/icon.svg");
   assert.deepEqual(packageInfo.magpie.permissions, ["providers:list"]);
   assert.ok(packageInfo.files.includes("page"));
@@ -66,7 +69,7 @@ test("visual form blocks invalid routes and insecure translation URLs", () => {
     enable: true, inputTranslation: true, outputTranslation: true };
   for (const change of [
     { alias: "../invalid" }, { provider: "bilingual" }, { provider: "group" },
-    { model: "nested/model" }, { model: "bilingual/coding" }, { baseURL: "http://127.0.0.1:8080" },
+    { model: "nested//model" }, { model: "bilingual/coding" }, { baseURL: "http://127.0.0.1:8080" },
     { baseURL: "https://user:password@api.deepseek.com" }, { translatorModel: "" },
   ]) assert.throws(() => makeOptions({}, { ...input, ...change }));
 });
@@ -93,4 +96,35 @@ test("helpers normalize pasted chat/completions endpoints and provider/model str
     outputTranslation: true,
   });
   assert.equal(saved.translator.baseURL, "https://api.openai.com/v1");
+});
+
+test("gateway selects active models while cached metadata fills unpicked rows without credentials", () => {
+  const cache = [{ id: "work", key: "private", models: [
+    { id: "org/model", name: "Previous", on: false, images: true, context: 4000, whole: 6000 },
+    { id: "off", on: true, headers: { Authorization: "private" } },
+  ] }, { id: "bilingual", models: [{ id: "coding" }] }];
+  const models = modelCatalog(cache, [
+    { id: "work/org/model", owned_by: "work", display_name: "New", reasoning_levels: ["low", "high"], max_output_tokens: 2000 },
+    { id: "work/added" }, { id: "auto/added", owned_by: "work" }, { id: "group/fallback" }, { id: "bilingual/test" },
+  ]);
+  assert.deepEqual([...models.keys()], ["work/org/model", "work/off", "work/added"]);
+  assert.deepEqual(models.get("work/org/model"), {
+    target: "work/org/model", name: "New", context: 4000, whole: 6000, output: 2000,
+    enabled: true, images: true, efforts: ["low", "high"],
+  });
+  assert.equal(models.get("work/off").enabled, false);
+  assert.doesNotMatch(JSON.stringify([...models.values()]), /private/);
+  assert.equal(modelCatalog(cache, null).get("work/off").enabled, true);
+  assert.equal(modelCatalog(cache, []).get("work/off").enabled, false);
+});
+
+test("generated aliases avoid existing mappings and preserve nested model IDs", async () => {
+  assert.deepEqual(resolveModelInput("work", "work/org/model"), { provider: "work", model: "org/model" });
+  assert.equal(routeAlias("work/org/model", {}), "org-model");
+  const first = { "org-model": "other/org/model" };
+  assert.equal(routeAlias("work/org/model", first), "work-org-model");
+  const alias = routeAlias("work/org/model", { ...first, "WORK-org-model": "old/model" });
+  assert.equal(alias, "work-org-model-2");
+  await configuration({ targetModels: { [alias]: "work/org/model" } });
+  await assert.rejects(configuration({ targetModels: { bad: "auto/test" } }));
 });

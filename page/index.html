@@ -12,21 +12,37 @@
   <main>
     <header class="intro">
       <h1>双语桥接</h1>
-      <p class="hint">将中文提问译为英文发给工作模型，再把回复译回中文；代码、图片与工具调用保持原样。</p>
+      <p class="hint">勾选工作模型并保存，客户端就能使用右侧显示的代理模型 ID。</p>
       <div id="preview-notice" class="notice" role="status" aria-live="polite" hidden></div>
     </header>
 
     <form id="settings">
       <section class="card">
-        <h2>工作模型</h2>
-        <p class="hint">实际处理任务并生成回答的上游模型。</p>
-        <div id="route-tabs" class="route-tabs" hidden></div>
-        <div class="grid">
-          <label>供应商 <select id="provider" name="provider" required disabled><option value="">正在读取供应商…</option></select></label>
-          <label>模型 ID <input id="model" name="model" required autocomplete="off" spellcheck="false" placeholder="例如 gpt-5.4" aria-describedby="model-help"></label>
+        <div class="toolbar">
+          <h2>工作模型</h2>
+          <button id="refresh" type="button">刷新目录</button>
         </div>
-        <p id="model-help" class="hint">从 MAGPIE 模型目录复制模型 ID，不含供应商前缀（直接粘贴「供应商/模型」会自动拆分）。</p>
-        <p id="route-preview" class="preview"></p>
+        <div class="grid">
+          <label>供应商 <select id="provider" disabled><option value="">正在读取供应商…</option></select></label>
+          <label>搜索模型 <input id="search" type="search" autocomplete="off" placeholder="名称、模型 ID 或别名"></label>
+        </div>
+        <div class="toolbar list-tools">
+          <span id="count" aria-live="polite"></span>
+          <button id="select-all" type="button">全选可用模型</button>
+          <button id="clear" type="button">取消选择</button>
+        </div>
+        <div id="model-list" role="group" aria-label="选择要代理的工作模型"></div>
+        <p id="catalog-hint" class="hint" role="status"></p>
+        <details id="manual">
+          <summary>手动添加或修改映射</summary>
+          <div id="route-tabs" class="route-tabs" hidden></div>
+          <div class="grid">
+            <label>模型 ID <input id="model" autocomplete="off" spellcheck="false" placeholder="例如 codex/gpt-5.4"></label>
+            <label>客户端模型别名 <input id="alias" autocomplete="off" spellcheck="false" placeholder="自定义别名"></label>
+          </div>
+          <p id="route-preview" class="preview"></p>
+          <button id="apply-route" type="button">加入已选</button>
+        </details>
       </section>
 
       <section class="card">
@@ -34,7 +50,7 @@
         <p class="hint">负责中英互译的接口，需兼容 OpenAI Chat Completions 协议。对话中的自然语言会发送至该服务。</p>
         <div class="grid">
           <label>接口地址 (HTTPS) <input id="base-url" name="baseURL" type="url" required autocomplete="off" spellcheck="false" placeholder="https://api.deepseek.com" aria-describedby="translator-help"></label>
-          <label>翻译模型 <input id="translator-model" name="translatorModel" required autocomplete="off" spellcheck="false" placeholder="例如 deepseek-chat"></label>
+          <label>翻译模型 <input id="translator-model" name="translatorModel" required autocomplete="off" spellcheck="false" placeholder="例如 deepseek-flash"></label>
         </div>
         <p id="translator-help" class="hint">请求自动拼接 /chat/completions。首次配置或更换服务后，请在「供应商 › 双语翻译代理」中填写对应的 API Key。</p>
       </section>
@@ -53,15 +69,14 @@
         <details id="advanced">
           <summary>高级与调试</summary>
           <div class="advanced-body">
-            <label class="alias-field">客户端模型别名 <input id="alias" name="alias" required pattern="[A-Za-z0-9][A-Za-z0-9_.-]*" autocomplete="off" spellcheck="false" placeholder="coding"><small>客户端通过 bilingual/&lt;别名&gt; 选择本插件（默认 coding）。修改别名会新增一条路由映射并保留原有别名。</small></label>
             <div class="switches">
-              <label><input id="preview-input" type="checkbox"><span><strong>仅预览发出的译文（调试模式）</strong><small>开启期间，对话仅回显处理后的请求文本，不调用工作模型。用于核对英文译文与代码保留效果；排查后请关闭、保存并重新加载插件。</small></span></label>
+              <label><input id="preview-input" type="checkbox"><span><strong>仅预览发出的译文（调试模式）</strong><small>开启期间，对话仅回显处理后的请求文本，不调用工作模型。用于核对英文译文与代码保留效果；排查后请关闭并保存。</small></span></label>
             </div>
           </div>
         </details>
       </section>
 
-      <footer><span id="status" role="status" aria-live="polite">正在读取设置…若长时间未响应，请在「插件」页重新加载。</span><button id="save" type="submit" disabled>保存设置</button></footer>
+      <footer><span id="status" role="status" aria-live="polite">正在读取设置…若长时间未响应，请在「插件」页重新加载。</span><button id="save" type="button" disabled>保存设置</button></footer>
     </form>
   </main>
 </body>

@@ -10,7 +10,7 @@ MAGPIE 原生双向翻译插件：让你用中文提问、用中文看回复，�
 
 - **只译自然语言**：图片、代码块、行内代码、路径、命令、JSON 与工具调用均原样透传或保留。
 - **不限工作模型**：支持 MAGPIE 中任意已启用的原生模型（Codex、Claude、Grok 等），协议转换与原账号鉴权由 MAGPIE 负责。
-- **零侵入、无额外代理**：不修改 MAGPIE 源码，不读取其他供应商凭据，翻译 API Key 由 MAGPIE 受保护存储统一管理。
+- **本机读取目录**：插件宿主通过回环地址提供设置页。原生账号鉴权和翻译 API Key 由 MAGPIE 管理。
 
 ---
 
@@ -33,19 +33,19 @@ magpie plugin add /absolute/path/to/magpie-bilingual
 ### 2. 配置工作模型与翻译服务
 打开 MAGPIE 左侧 **插件 › 双语桥接**：
 
-1. **工作模型**：选择上游供应商，并填入从 MAGPIE 模型目录复制的**模型 ID**（直接粘贴 `供应商/模型` 会自动拆分识别）。
-2. **翻译服务**：填写 HTTPS **接口地址**（默认 `https://api.deepseek.com`，请求会自动拼接 `/chat/completions`）与**翻译模型**（如 `deepseek-chat`）。
-3. **翻译规则**：按需开关「启用双语翻译」「中文输入译为英文」「模型回复译回中文」。
-4. 点击右下角 **保存设置**，然后到 **插件** 页点击**重新加载**使配置生效。
+1. 选择**供应商**，勾选需要翻译代理的模型。可以按名称、模型 ID 或别名搜索。全选和取消选择仅影响当前筛选结果，切换供应商会保留已选项。
+2. 右侧显示客户端模型名，例如 `codex/gpt-5.4` 对应 `bilingual/gpt-5.4`。同名模型优先保留已有 ID，后加入的模型自动加供应商前缀。取消勾选并保存会移除该条映射。展开**手动添加或修改映射**可自定义别名。
+3. 首次配置默认使用 `https://api.deepseek.com` 和 `deepseek-flash`。官方 Flash 请求关闭思考模式。已有翻译服务配置会自动回填。
+4. 按需设置输入、输出的翻译方向，点击**保存设置**。插件会核对网关的模型列表，显示已同步的数量。如果此前手动限制过代理供应商的可见模型，插件会通过 MAGPIE 命令行把该供应商恢复为展示所有已勾选的模型。
 
-> 若需配置多个映射，可展开 **高级与调试** 修改「客户端模型别名」并保存，页面顶部会出现路由切换标签，原有别名映射会自动保留。
+插件合并本地网关 `/v1/models` 和 MAGPIE 供应商页面的缓存 `~/.cache/magpie/providers-state.json`（支持 `XDG_CACHE_HOME`）。网关决定当前可用状态。未启用的模型会置灰，请先在对应供应商启用，再点**刷新目录**。缓存缺失时只能列出网关返回的模型，网关不可用时会提示当前使用缓存。目录只返回模型标识、名称、启用状态和能力信息。代理模型优先使用原模型名称。插件从缓存读取总上下文、输入和输出上限、图片支持和推理档位。
 
-### 3. 填写翻译 API Key 并启用模型
+### 3. 首次使用时填写翻译 API Key
 1. 进入 MAGPIE 左侧 **供应商 › 双语翻译代理**，填入翻译服务的 **API Key**。
-2. 在该供应商的模型列表中启用 `coding`（或你自定义的别名）。
+2. 如果设置页提示尚未确认同步，返回设置页再保存一次。
 
 ### 4. 在客户端中使用
-在 Claude Code、T3 Code 或其他支持 Anthropic Messages API 的客户端中，将模型选为 `bilingual/coding` 即可开始对话。
+在 Claude Code、T3 Code 或其他支持 Anthropic Messages API 的客户端中，选择设置页显示的客户端模型名，例如 `bilingual/gpt-5.4`。
 
 ---
 
@@ -54,9 +54,9 @@ magpie plugin add /absolute/path/to/magpie-bilingual
 插件内置了**仅预览发出的译文（调试模式）**，方便你核对翻译效果与代码保留情况：
 
 1. 打开 **插件 › 双语桥接**，展开底部 **高级与调试**。
-2. 勾选 **仅预览发出的译文（调试模式）**，点击 **保存设置** 并在 **插件** 页重新加载插件。
-3. 用 `bilingual/coding` 发送一条测试消息，对话会直接返回处理后的英文内容（**不会调用工作模型，也不写入插件日志**）。
-4. 确认无误后，记得**取消勾选该开关、保存并重新加载插件**，即可恢复正常对话。
+2. 勾选 **仅预览发出的译文（调试模式）**，点击 **保存设置**。
+3. 用已启用的代理模型发送一条测试消息，对话会直接返回处理后的英文内容（**不会调用工作模型，也不写入插件日志**）。
+4. 确认无误后，记得**取消勾选该开关并保存**，即可恢复正常对话。
 
 ---
 
@@ -90,7 +90,7 @@ magpie plugin add /absolute/path/to/magpie-bilingual
      },
      "translator": {
        "baseURL": "https://api.deepseek.com",
-       "model": "REPLACE_WITH_YOUR_TRANSLATION_MODEL"
+       "model": "deepseek-flash"
      }
    }
    ```
@@ -101,7 +101,7 @@ magpie plugin add /absolute/path/to/magpie-bilingual
 
    ```sh
    magpie plugin login bilingual
-   magpie provider models bilingual +coding
+   magpie provider models bilingual all
    ```
 
 3. 在 MAGPIE 中重新加载本插件。
@@ -117,6 +117,8 @@ magpie plugin add /absolute/path/to/magpie-bilingual
 | `translateSystem` | `false` | 是否翻译 `system` 提示词 |
 | `previewInput` | `false` | 调试预览模式：仅回显处理后的请求文本，不调用工作模型 |
 | `targetModels` | `{}` | 虚拟别名到原生 `provider/model` 的映射 |
+| `formerAliases` | `{}` | 旧客户端 ID 到原生模型的映射，仅在该目标仍被选中时接受旧 ID，列表中只发布当前 ID |
+| `catalogPort` | `34827` | 宿主内置设置页的本机端口，MAGPIE 可为插件分配其他端口 |
 | `gateway` | 自动读取本地端口 | 仅允许回环 IP（如 `http://127.0.0.1:端口`） |
 | `timeoutMs` | `120000` | 整个请求（含流与翻译）的总时限 |
 | `maxTextChars` | `100000` | 单文本块最大字符数 |
@@ -125,7 +127,7 @@ magpie plugin add /absolute/path/to/magpie-bilingual
 | `outputFallback` | `"english"` | 输出翻译失败策略：`"english"`（回退原文）或 `"error"`（报错） |
 | `logLevel` | `"error"` | 日志级别：`"silent"` / `"error"` / `"info"` |
 | `translator.baseURL` | `https://api.deepseek.com` | OpenAI-compatible 翻译接口地址 |
-| `translator.model` | 无 | 必填，翻译模型名称 |
+| `translator.model` | 设置页预填 `deepseek-flash` | 翻译模型名称 |
 | `translator.trustedOrigins` | `["https://api.deepseek.com"]` | 允许出站的 HTTPS origin 白名单 |
 | `translator.timeoutMs` | `15000` | 单次翻译调用时限 |
 | `translator.retries` | `1` | 额外重试次数（上限 `3`；4xx 鉴权/参数错误不重试） |

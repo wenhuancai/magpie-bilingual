@@ -2,7 +2,7 @@
 function providerChoices(value) {
   const entries = Array.isArray(value) ? value : value?.providers ?? value?.data ?? [];
   return entries.filter((entry) => entry && typeof entry.id === "string"
-    && entry.id !== "bilingual" && entry.id !== "group").map(({ id, name }) => ({ id, name: name || id }));
+    && !/^(bilingual|group|auto)$/i.test(entry.id)).map(({ id, name }) => ({ id, name: name || id }));
 }
 
 function splitTarget(target) {
@@ -22,23 +22,33 @@ function resolveModelInput(provider, model, knownProviders = []) {
   if (slash <= 0 || slash === cleanModel.length - 1) return { provider: cleanProvider, model: cleanModel };
   const prefix = cleanModel.slice(0, slash);
   const rest = cleanModel.slice(slash + 1);
-  if (/\s|\//.test(rest)) return { provider: cleanProvider, model: cleanModel };
+  if (/\s|^\/|\/\//.test(rest)) return { provider: cleanProvider, model: cleanModel };
   if (prefix === cleanProvider || knownProviders.includes(prefix)) {
     return { provider: prefix, model: rest };
   }
   return { provider: cleanProvider, model: cleanModel };
 }
 
-function makeOptions(current, form) {
+function routeAlias(target, targets) {
+  const { provider, model } = splitTarget(target);
+  const sanitize = (id) => id.replace(/[^a-zA-Z0-9_.-]+/g, "-").replace(/^[^a-zA-Z0-9]+/, "");
+  const base = sanitize(model) || "model";
+  const used = new Set(Object.keys(targets).map((alias) => alias.toLowerCase()));
+  if (!used.has(base.toLowerCase())) return base;
+  const qualified = (sanitize(provider) || "provider") + "-" + base;
+  let alias = qualified;
+  for (let i = 2; used.has(alias.toLowerCase()); i++) alias = qualified + "-" + i;
+  return alias;
+}
+
+function manualRoute(form) {
   const alias = form.alias.trim();
   const provider = form.provider.trim();
   const model = form.model.trim();
-  const baseURL = normalizeBaseURL(form.baseURL);
-  const translatorModel = form.translatorModel.trim();
   if (!/^[A-Za-z0-9][\w.-]*$/.test(alias)) {
     throw new Error("模型别名需以字母或数字开头，仅限字母、数字、点、下划线或短横线。");
   }
-  if (!/^[a-zA-Z0-9][\w.-]*$/.test(provider) || ["bilingual", "group"].includes(provider.toLowerCase())) {
+  if (!/^[a-zA-Z0-9][\w.-]*$/.test(provider) || ["bilingual", "group", "auto"].includes(provider.toLowerCase())) {
     throw new Error("请选择有效的工作模型供应商（不可选择双语翻译代理自身或分组路由）。");
   }
   if (!model) {
@@ -47,9 +57,16 @@ function makeOptions(current, form) {
   if (/^bilingual\//i.test(model)) {
     throw new Error("请填写上游工作模型的 ID，而非 bilingual/ 虚拟别名。");
   }
-  if (/\s|\//.test(model)) {
-    throw new Error("模型 ID 请勿包含空格或「供应商/」前缀（例如填 gpt-5.4）。");
+  if (!/^[^/\s]+(?:\/[^/\s]+)*$/.test(model)) {
+    throw new Error("模型 ID 不能包含空格或空路径段。");
   }
+  return { [alias]: provider + "/" + model };
+}
+
+function makeOptions(current, form) {
+  const targetModels = form.targetModels ?? { ...current.targetModels, ...manualRoute(form) };
+  const baseURL = normalizeBaseURL(form.baseURL);
+  const translatorModel = form.translatorModel.trim();
   let parsed;
   try { parsed = new URL(baseURL); } catch { throw new Error("请填写有效的翻译服务接口地址（以 https:// 开头）。"); }
   if (parsed.protocol !== "https:") {
@@ -59,13 +76,17 @@ function makeOptions(current, form) {
     throw new Error("接口地址仅填基础路径（如 https://api.deepseek.com），请勿包含账号密码、? 参数或 # 锚点。");
   }
   if (!translatorModel) {
-    throw new Error("请填写翻译模型名称（例如 deepseek-chat）。");
+    throw new Error("请填写翻译模型名称（例如 deepseek-flash）。");
   }
   const translator = { ...current.translator, baseURL, model: translatorModel,
     trustedOrigins: [parsed.origin] };
+  const selected = new Set(Object.values(targetModels));
+  const formerAliases = Object.fromEntries(Object.entries(current.formerAliases ?? {})
+    .filter(([alias, target]) => selected.has(target) && !Object.hasOwn(targetModels, alias)));
   return {
     ...current,
-    targetModels: { ...current.targetModels, [alias]: `${provider}/${model}` },
+    ...(current.formerAliases && { formerAliases }),
+    targetModels,
     translator,
     enable: form.enable,
     previewInput: form.previewInput ?? false,
@@ -76,28 +97,25 @@ function makeOptions(current, form) {
 
 
 const element = (id) => document.getElementById(id);
-const status = (text, error = false, tone = "") => {
-  const node = element("status");
-  node.textContent = text;
-  node.dataset.error = String(error);
-  node.dataset.tone = tone;
-};
-
-const FIELD_IDS = [
-  "alias", "provider", "model", "base-url", "translator-model",
-  "enabled", "preview-input", "input-translation", "output-translation",
-];
-
+const select = element("provider");
 let current = {};
+let targets = {};
+let catalog = {};
 let knownIds = [];
 let baseline = "";
+let editing = false;
+let manualTarget = "";
+
+function status(text, tone = "") {
+  const node = element("status");
+  node.textContent = text;
+  node.dataset.error = String(tone === "error");
+  node.dataset.tone = tone;
+}
 
 function readForm() {
-  const resolved = resolveModelInput(element("provider").value, element("model").value, knownIds);
   return {
-    alias: element("alias").value.trim(),
-    provider: resolved.provider,
-    model: resolved.model,
+    targetModels: { ...targets },
     baseURL: normalizeBaseURL(element("base-url").value),
     translatorModel: element("translator-model").value.trim(),
     enable: element("enabled").checked,
@@ -107,222 +125,313 @@ function readForm() {
   };
 }
 
-function preview() {
-  const { alias, provider, model } = readForm();
-  const node = element("route-preview");
-  if (alias && provider && model) {
-    node.dataset.empty = "false";
-    node.textContent = `客户端模型  bilingual/${alias}  →  工作模型  ${provider}/${model}`;
-  } else {
-    node.dataset.empty = "true";
-    node.textContent = `填写模型 ID 后，可在客户端选用 bilingual/${alias || "coding"}`;
-  }
-}
-
-function syncSwitches() {
+function syncForm() {
   const on = element("enabled").checked;
-  const inputToggle = element("input-translation");
-  const outputToggle = element("output-translation");
-  inputToggle.disabled = !on;
-  outputToggle.disabled = !on;
+  const input = element("input-translation");
+  const output = element("output-translation");
+  input.disabled = output.disabled = !on;
   element("direction-group").dataset.disabled = String(!on);
-  element("direction-hint").hidden = !on || inputToggle.checked || outputToggle.checked;
-}
-
-function syncPreviewNotice() {
-  const savedOn = current.previewInput === true;
-  const checked = element("preview-input").checked;
+  element("direction-hint").hidden = !on || input.checked || output.checked;
   const notice = element("preview-notice");
-  const message = savedOn && checked
-    ? "当前处于「仅预览发出的译文」调试模式：对话只会返回译后文本，不会调用工作模型。排查完成后请关闭此项，保存并重新加载插件。"
-    : !savedOn && checked
-      ? "即将开启「仅预览发出的译文」：保存并重新加载插件后，对话只会返回译后文本，不会调用工作模型。"
-      : savedOn && !checked
-        ? "已取消「仅预览发出的译文」：请点击「保存设置」并重新加载插件，恢复工作模型正常回复。"
-        : "";
-  notice.hidden = !message;
-  notice.textContent = message;
+  const preview = element("preview-input").checked;
+  notice.hidden = !preview && !current.previewInput;
+  notice.textContent = preview
+    ? "仅预览发出的译文。启用期间对话只返回译后文本，不调用工作模型。"
+    : "保存设置后，恢复工作模型正常回复。";
+  const dirty = editing || JSON.stringify(readForm()) !== baseline;
+  status(dirty ? "有未保存的更改" : "", dirty ? "dirty" : "");
 }
 
-const snapshot = () => JSON.stringify(readForm());
-
-function restingMessage() {
-  if (!knownIds.length) return "未检测到可用供应商，请先在「供应商」页添加并启用工作模型。";
-  if (!element("model").value.trim() || !element("translator-model").value.trim()) {
-    return "首次配置请补全工作模型与翻译模型，并在「供应商 › 双语翻译代理」中填写翻译 API Key。";
+function updateProviders(available) {
+  const previous = select.value;
+  const providers = new Map(providerChoices(available).map(({ id, name }) => [id, name]));
+  for (const target of [...Object.values(targets), ...catalog.models.map((model) => model.target)]) {
+    const { provider } = splitTarget(target);
+    if (!providers.has(provider)) providers.set(provider, provider);
   }
-  return "";
-}
-
-function ensureProviderOption(select, id) {
-  if (!id || knownIds.includes(id)) return;
-  knownIds.push(id);
-  const option = document.createElement("option");
-  option.value = id;
-  option.textContent = id;
-  select.append(option);
-}
-
-function applyModelPaste() {
-  const select = element("provider");
-  const modelInput = element("model");
-  const resolved = resolveModelInput(select.value, modelInput.value, knownIds);
-  if (resolved.provider !== select.value || resolved.model !== modelInput.value.trim()) {
-    select.value = resolved.provider;
-    modelInput.value = resolved.model;
+  knownIds = [...providers.keys()];
+  select.replaceChildren();
+  for (const [id, name] of providers) {
+    const option = document.createElement("option");
+    option.value = id;
+    option.textContent = name === id ? id : name + " (" + id + ")";
+    select.append(option);
   }
+  const first = Object.values(targets)[0] || catalog.models.find((model) => model.enabled)?.target || "";
+  select.value = providers.has(previous) ? previous : splitTarget(first).provider || knownIds[0] || "";
+  select.disabled = !knownIds.length;
 }
 
-function renderRouteTabs(select) {
-  const entries = Object.entries(current.targetModels ?? {});
+function renderTabs() {
   const tabs = element("route-tabs");
   tabs.replaceChildren();
-  if (entries.length <= 1) {
-    tabs.hidden = true;
-    return;
-  }
-  tabs.hidden = false;
+  tabs.hidden = !Object.keys(targets).length;
+  if (tabs.hidden) return;
   const label = document.createElement("span");
-  label.textContent = "已配置路由：";
+  label.textContent = "编辑已有别名";
   tabs.append(label);
-  const activeAlias = element("alias").value.trim();
-  for (const [aliasKey, target] of entries) {
+  for (const [alias, target] of Object.entries(targets)) {
     const button = document.createElement("button");
     button.type = "button";
-    button.textContent = `bilingual/${aliasKey}`;
-    button.setAttribute?.("aria-selected", String(aliasKey === activeAlias));
-    button.addEventListener?.("click", () => {
-      const parsed = splitTarget(target);
-      ensureProviderOption(select, parsed.provider);
-      element("alias").value = aliasKey;
-      select.value = parsed.provider || knownIds[0] || "";
-      element("model").value = parsed.model;
-      baseline = snapshot();
-      preview();
-      renderRouteTabs(select);
-      status(restingMessage());
+    button.textContent = "bilingual/" + alias;
+    button.addEventListener("click", () => {
+      if (editing) {
+        try { applyRoute(); } catch (error) { status(error.message, "error"); return; }
+      }
+      const { provider, model } = splitTarget(targets[alias] || target);
+      select.value = provider;
+      element("search").value = "";
+      element("alias").value = alias;
+      element("model").value = model;
+      manualTarget = target;
+      editing = false;
+      renderModels();
+      previewRoute();
+      syncForm();
     });
     tabs.append(button);
   }
 }
 
-function onFieldInput(select) {
-  preview();
-  syncSwitches();
-  syncPreviewNotice();
-  renderRouteTabs(select);
-  if (snapshot() !== baseline) status("有未保存的更改", false, "dirty");
-  else status(restingMessage());
+function manualInput() {
+  const provider = select.value;
+  const model = element("model").value.trim();
+  // A catalog ID can itself start with a known provider, e.g. openrouter/openai/gpt.
+  const target = provider + "/" + model;
+  const exact = target === manualTarget || catalog.models.some((entry) => entry.target === target);
+  const resolved = exact ? { provider, model } : resolveModelInput(provider, model, knownIds);
+  return { alias: element("alias").value.trim(), ...resolved };
+}
+
+function previewRoute() {
+  const { provider, model, alias } = manualInput();
+  element("route-preview").textContent = model && alias
+    ? "bilingual/" + alias + " → " + provider + "/" + model
+    : "粘贴供应商/模型或填写模型 ID。同名别名将更新原映射。";
+}
+
+function applyRoute() {
+  const form = manualInput();
+  const route = manualRoute(form);
+  if (catalog.models.some((item) => item.target === route[form.alias] && !item.enabled)
+    && current.targetModels?.[form.alias] !== route[form.alias]) {
+    throw new Error("请先在 MAGPIE 供应商中启用该模型，再刷新目录。");
+  }
+  Object.assign(targets, route);
+  manualTarget = "";
+  select.value = form.provider;
+  element("search").value = element("model").value = "";
+  element("alias").value = "";
+  editing = false;
+  renderModels();
+  previewRoute();
+  syncForm();
+}
+
+function modelRows() {
+  const prefix = select.value + "/";
+  const rows = new Map();
+  for (const model of catalog.models) {
+    if (model.target.startsWith(prefix)) rows.set(model.target, { ...model, aliases: [] });
+  }
+  // Keep saved aliases visible even when their provider is offline or the catalog changed.
+  for (const [alias, target] of Object.entries({ ...current.targetModels, ...targets })) {
+    if (!target.startsWith(prefix)) continue;
+    if (!rows.has(target)) rows.set(target, { target, aliases: [], missing: true });
+    rows.get(target).aliases.push(alias);
+  }
+  const query = element("search").value.trim().toLowerCase();
+  const visible = [];
+  for (const model of rows.values()) {
+    for (const alias of model.aliases.length ? model.aliases : [""]) {
+      if ([model.target, model.name, alias].join(" ").toLowerCase().includes(query)) {
+        visible.push({ ...model, alias, checked: targets[alias] === model.target });
+      }
+    }
+  }
+  return visible.sort((a, b) => Number(!!b.enabled) - Number(!!a.enabled));
+}
+
+function toggle(row, checked) {
+  if (!checked) delete targets[row.alias];
+  else targets[row.alias || routeAlias(row.target, { ...current.formerAliases, ...current.targetModels, ...targets })] = row.target;
+}
+
+function renderModels() {
+  const rows = modelRows();
+  const list = element("model-list");
+  const scroll = list.scrollTop;
+  list.replaceChildren();
+  for (const row of rows) {
+    const label = document.createElement("label");
+    label.className = "model-row";
+    label.title = [row.target, row.context && "最大输入 " + row.context.toLocaleString(), row.output && "最大输出 " + row.output.toLocaleString(),
+      row.efforts?.length && "推理档位 " + row.efforts.join(" / ")].filter(Boolean).join(" · ");
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = row.checked;
+    box.disabled = !row.enabled && !row.alias;
+    box.addEventListener("change", () => {
+      toggle(row, box.checked);
+      renderModels();
+      syncForm();
+      list.children[rows.indexOf(row)]?.children?.[0]?.focus?.({ preventScroll: true });
+    });
+    label.append(box);
+    const title = document.createElement("span");
+    const id = splitTarget(row.target).model;
+    title.textContent = row.name || id;
+    const info = document.createElement("small");
+    info.textContent = [row.name && row.name !== id && id,
+      (row.whole || row.context) && (row.whole || row.context).toLocaleString() + " 上下文", row.images && "图片",
+      row.missing ? "目录外映射" : !row.enabled && "请先在 MAGPIE 启用"].filter(Boolean).join(" · ");
+    if (info.textContent) title.append(info);
+    label.append(title);
+    if (row.alias) {
+      const alias = document.createElement("code");
+      alias.textContent = "bilingual/" + row.alias;
+      label.append(alias);
+    }
+    list.append(label);
+  }
+  list.scrollTop = scroll;
+  const selected = rows.filter((row) => row.checked).length;
+  const filtered = !!element("search").value.trim();
+  element("select-all").textContent = filtered ? "全选匹配的可用模型" : "全选可用模型";
+  element("clear").textContent = filtered ? "取消匹配项" : "取消选择";
+  element("count").textContent = "已选 " + selected + " / " + rows.length + " · 全部供应商共 " + Object.keys(targets).length + " 条映射";
+  element("select-all").disabled = !rows.some((row) => row.enabled && !row.checked);
+  element("clear").disabled = !selected;
+  const hints = [];
+  if (!catalog.live) hints.push(catalog.cached ? "网关暂不可用，当前显示缓存。" : "目录暂不可用，可手动配置或刷新重试。");
+  else if (!catalog.cached) hints.push("当前仅显示网关已启用的模型。");
+  if (!rows.length && filtered) hints.push("没有匹配的模型。");
+  else if (!rows.length && catalog.live) hints.push("当前供应商暂无模型。");
+  element("catalog-hint").textContent = hints.join(" ");
+  renderTabs();
+}
+
+async function refresh() {
+  const button = element("refresh");
+  button.disabled = true;
+  button.textContent = "读取中…";
+  try {
+    const [available, result] = await Promise.allSettled([magpie.read("providers:list"), magpie.catalog?.()]);
+    catalog = result.value ?? { models: catalog.models ?? [], cached: !!catalog.models?.length };
+    updateProviders(available.value);
+    renderModels();
+  } finally {
+    button.disabled = false;
+    button.textContent = "刷新目录";
+  }
+}
+
+async function save(event) {
+  event.preventDefault();
+  const button = element("save");
+  if (button.disabled || !element("settings").reportValidity()) return;
+  button.disabled = true;
+  button.textContent = "保存中…";
+  try {
+    if (editing) {
+      element("manual").open = true;
+      applyRoute();
+    }
+    const form = readForm();
+    const next = makeOptions(current, form);
+    current = await magpie.options.set(next);
+    baseline = JSON.stringify(form);
+    renderModels();
+    syncForm();
+    status("设置已保存，正在同步代理模型…");
+    const synced = await magpie.syncModels?.(current.targetModels);
+    if (JSON.stringify(readForm()) === baseline && !editing) {
+      element("base-url").value = form.baseURL;
+      element("translator-model").value = form.translatorModel;
+      if (synced) status("已同步 " + Object.keys(current.targetModels).length + " 个代理模型。", "success");
+      else status("设置已保存，尚未确认同步。请检查「双语翻译代理」的 API Key 和网关后重新保存。", "error");
+    } else syncForm();
+  } catch (error) {
+    status(error.message || "保存失败，请重试。", "error");
+  } finally {
+    button.disabled = false;
+    button.textContent = "保存设置";
+  }
 }
 
 async function start() {
   await magpie.ready;
-  const [options, available] = await Promise.all([
-    magpie.options.get(), magpie.read("providers:list"),
-  ]);
-  current = options && typeof options === "object" ? options : {};
-  const targets = current.targetModels ?? {};
-  const first = Object.entries(targets)[0] ?? ["coding", ""];
-  const { provider, model } = splitTarget(first[1]);
-  const select = element("provider");
-  select.replaceChildren();
-  const providers = providerChoices(available);
-  if (provider && !providers.some((entry) => entry.id === provider)) providers.push({ id: provider, name: provider });
-  knownIds = providers.map((entry) => entry.id);
-  for (const entry of providers) {
-    const option = document.createElement("option");
-    option.value = entry.id;
-    option.textContent = entry.name === entry.id ? entry.id : `${entry.name} (${entry.id})`;
-    select.append(option);
-  }
-  if (!providers.length) {
-    const option = document.createElement("option");
-    option.textContent = "暂无可用供应商";
-    option.value = "";
-    select.append(option);
-  }
-  select.value = provider || providers[0]?.id || "";
-  element("alias").value = first[0];
-  element("model").value = model;
+  current = await magpie.options.get() ?? {};
+  targets = { ...current.targetModels };
   element("base-url").value = current.translator?.baseURL ?? "https://api.deepseek.com";
-  element("translator-model").value = current.translator?.model ?? "";
+  element("translator-model").value = current.translator?.model ?? (element("base-url").value === "https://api.deepseek.com" ? "deepseek-flash" : "");
   element("enabled").checked = current.enable !== false;
   element("preview-input").checked = current.previewInput === true;
-  if (current.previewInput === true) element("advanced").open = true;
+  element("advanced").open = current.previewInput === true;
   element("input-translation").checked = current.inputTranslation !== false;
   element("output-translation").checked = current.outputTranslation !== false;
-
-  for (const id of FIELD_IDS) {
-    element(id).addEventListener("input", () => onFieldInput(select));
-    element(id).addEventListener("change", () => onFieldInput(select));
-  }
-  element("model").addEventListener("change", () => {
-    applyModelPaste();
-    onFieldInput(select);
-  });
-  element("base-url").addEventListener("change", () => {
-    if (element("base-url").value.trim()) element("base-url").value = normalizeBaseURL(element("base-url").value);
-    onFieldInput(select);
-  });
-
-  preview();
-  syncSwitches();
-  syncPreviewNotice();
-  renderRouteTabs(select);
-  baseline = snapshot();
-  select.disabled = !providers.length;
-  element("save").disabled = !providers.length;
-  status(restingMessage());
-
-  element("settings").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    applyModelPaste();
-    if (element("base-url").value.trim()) element("base-url").value = normalizeBaseURL(element("base-url").value);
-    const aliasInput = element("alias");
-    if (aliasInput.checkValidity && !aliasInput.checkValidity()) element("advanced").open = true;
-    if (!event.currentTarget.reportValidity()) return;
-    const button = element("save");
-    const previousTargets = current.targetModels ?? {};
-    const previousPreview = current.previewInput === true;
-    button.disabled = true;
-    button.dataset.saving = "true";
-    button.textContent = "保存中…";
-    status("正在保存…");
-    try {
-      const form = readForm();
-      const next = makeOptions(current, form);
-      const { alias } = form;
-      const isNewAlias = !(alias in previousTargets);
-      current = await magpie.options.set(next);
-      element("alias").value = alias;
-      element("model").value = element("model").value.trim();
-      element("base-url").value = current.translator?.baseURL ?? element("base-url").value;
-      element("translator-model").value = element("translator-model").value.trim();
-      syncPreviewNotice();
-      renderRouteTabs(select);
-      baseline = snapshot();
-      if (isNewAlias) {
-        status(`已保存。请在「插件」页重新加载本插件，并在「供应商 › 双语翻译代理」中启用 bilingual/${alias}。`, false, "success");
-      } else if (current.previewInput === true && !previousPreview) {
-        status("已保存。请在「插件」页重新加载本插件；之后对话将仅返回译文预览。", false, "success");
-      } else if (current.previewInput !== true && previousPreview) {
-        status("已保存。请在「插件」页重新加载本插件，恢复工作模型正常回复。", false, "success");
-      } else {
-        status("已保存。在「插件」页重新加载本插件后生效。", false, "success");
-      }
-    } catch (error) {
-      status(error instanceof Error ? error.message : "保存失败，请重试。", true);
-    } finally {
-      button.dataset.saving = "false";
-      button.textContent = "保存设置";
-      button.disabled = false;
+  element("alias").value = "";
+  baseline = JSON.stringify(readForm());
+  await refresh();
+  element("manual").open = !catalog.models.length;
+  element("refresh").addEventListener("click", refresh);
+  select.addEventListener("change", () => {
+    const nextProvider = select.value;
+    if (editing) {
+      select.value = splitTarget(manualTarget).provider;
+      try { applyRoute(); } catch (error) { status(error.message, "error"); return; }
+      select.value = nextProvider;
     }
+    element("search").value = "";
+    manualTarget = "";
+    element("model").value = "";
+    element("alias").value = "";
+    renderModels();
+    previewRoute();
   });
-  element("alias").addEventListener("invalid", () => {
-    element("advanced").open = true;
+  element("search").addEventListener("input", renderModels);
+  for (const id of ["select-all", "clear"]) {
+    element(id).addEventListener("click", () => {
+      for (const row of modelRows()) {
+        if (id === "clear" && row.checked) toggle(row, false);
+        if (id === "select-all" && row.enabled && !row.checked) toggle(row, true);
+      }
+      renderModels();
+      syncForm();
+    });
+  }
+  for (const id of ["alias", "model"]) {
+    const edit = () => {
+      const form = manualInput();
+      manualTarget = form.provider + "/" + form.model;
+      editing = !!form.model && targets[form.alias] !== manualTarget;
+      previewRoute();
+      syncForm();
+    };
+    element(id).addEventListener("input", edit);
+    element(id).addEventListener("change", () => {
+      const { model, provider } = manualInput();
+      select.value = provider;
+      manualTarget = provider + "/" + model;
+      element("model").value = model;
+      renderModels();
+      edit();
+    });
+  }
+  element("apply-route").addEventListener("click", () => {
+    try { applyRoute(); } catch (error) { status(error.message, "error"); }
   });
+  for (const id of ["base-url", "translator-model", "enabled", "preview-input", "input-translation", "output-translation"]) {
+    element(id).addEventListener("input", syncForm);
+    element(id).addEventListener("change", syncForm);
+  }
+  element("settings").addEventListener("submit", save);
+  element("save").addEventListener("click", save);
+  element("save").disabled = false;
+  previewRoute();
+  syncForm();
 }
 
-start().catch((error) => status(error instanceof Error ? error.message : "页面加载失败，请在「插件」页重新加载后重试。", true));
+start().catch((error) => status(error.message || "页面加载失败，请重新加载插件。", "error"));
 
 })();

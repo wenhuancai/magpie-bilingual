@@ -18,7 +18,7 @@ test("classic page script initializes providers and saved switches", async () =>
   const html = await readFile(new URL("../page/index.html", import.meta.url), "utf8");
   assert.ok(html.includes('src="bundle.js" defer'));
   runInNewContext(bundle, {
-    document: { getElementById: node, createElement: () => ({}) },
+    document: { getElementById: node, createElement: () => ({ append() {}, addEventListener() {} }) },
     magpie: {
       ready: Promise.resolve(),
       options: { get: async () => ({ targetModels: { coding: "codex/test" }, enable: true }) },
@@ -34,7 +34,7 @@ test("classic page script initializes providers and saved switches", async () =>
   assert.equal(node("save").disabled, false);
 });
 
-test("settings page links master switch, preview notice, route tabs, and dirty save flow", async () => {
+async function settingsPage(catalog, syncModels = async () => true) {
   const nodes = new Map();
   const makeElement = () => {
     const listeners = new Map();
@@ -83,11 +83,17 @@ test("settings page links master switch, preview notice, route tabs, and dirty s
         }),
         set: async (next) => { savedPayload = next; return next; },
       },
+      catalog, syncModels,
       read: async () => [{ id: "codex", name: "Codex" }, { id: "anthropic", name: "Anthropic" }],
     },
   });
   await new Promise((resolve) => setImmediate(resolve));
 
+  return { node, saved: () => savedPayload };
+}
+
+test("settings page links master switch, preview notice, route tabs, and dirty save flow", async () => {
+  const { node, saved } = await settingsPage();
   assert.equal(node("advanced").open, true);
   assert.equal(node("preview-notice").hidden, false);
   assert.equal(node("route-tabs").hidden, false);
@@ -122,8 +128,52 @@ test("settings page links master switch, preview notice, route tabs, and dirty s
 
   node("settings").dispatch("submit");
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(savedPayload.targetModels.review, "codex/gpt-5.4-mini");
-  assert.equal(savedPayload.previewInput, false);
+  assert.equal(saved().targetModels.review, "codex/gpt-5.4-mini");
+  assert.equal(saved().previewInput, false);
   assert.equal(node("preview-notice").hidden, true);
   assert.equal(node("status").dataset.tone, "success");
+});
+
+test("selecting, filtering and removing aliases across providers persists through the sandbox save button", async () => {
+  const { node, saved } = await settingsPage(async () => ({ live: true, cached: true, models: [
+    { target: "codex/gpt-5.4", enabled: true },
+    { target: "codex/org/mini:free", enabled: true },
+    { target: "codex/unpicked", enabled: false },
+    { target: "anthropic/mini", enabled: true },
+  ] }));
+  const box = (index) => node("model-list").children[index].children[0];
+  assert.equal(box(0).checked, true);
+  assert.equal(box(2).disabled, true);
+  node("select-all").dispatch("click");
+  node("search").value = "5.4";
+  node("search").dispatch("input");
+  node("clear").dispatch("click");
+  node("provider").value = "anthropic";
+  node("provider").dispatch("change");
+  box(0).checked = true;
+  box(0).dispatch("change");
+  node("refresh").dispatch("click");
+  await new Promise((resolve) => setImmediate(resolve));
+  node("save").dispatch("click");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual({ ...saved().targetModels }, {
+    review: "anthropic/claude-sonnet-4-6", "org-mini-free": "codex/org/mini:free",
+    mini: "anthropic/mini",
+  });
+  assert.equal(saved().translator.model, "deepseek-chat");
+});
+
+test("failed visibility sync preserves saved settings and allows retry", async () => {
+  let attempts = 0;
+  const { node, saved } = await settingsPage(undefined, async (targets) => {
+    assert.equal(targets.coding, "codex/gpt-5.4");
+    return ++attempts > 1;
+  });
+  node("save").dispatch("click");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(saved().targetModels.coding, "codex/gpt-5.4");
+  assert.match(node("status").textContent, /尚未确认同步/);
+  node("save").dispatch("click");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.match(node("status").textContent, /已同步 2/);
 });

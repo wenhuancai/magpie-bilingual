@@ -22,11 +22,13 @@
 ```sh
 npm run build
 npm test
+npm run test:perf
 npm run test:host
 ```
 
 - 修改 `page/app.js` 或 `page/settings.js` 后，运行 `npm run build` 并一并提交生成的 `page/bundle.js`。
 - `npm test` 使用 Node.js 内置测试框架运行离线用例。可用 `node --test test/bridge.test.mjs` 单独验证桥接逻辑。
+- `npm run test:perf` 运行离线性能基准，测量翻译请求大小、桥接耗时和缓存复用。[复测步骤与样本结果](test-plan.md#离线性能基准)
 - `npm run test:host` 在隔离的配置目录中验证插件加载。Linux 或自定义安装路径可通过 `MAGPIE_BIN` 指定 Magpie 可执行文件。
 
 ## 验证真实模型

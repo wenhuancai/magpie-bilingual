@@ -10,6 +10,7 @@
     "build": "node scripts/build-page.mjs",
     "prepack": "npm run build",
     "test": "node --test test/*.test.mjs",
+    "test:perf": "node scripts/benchmark.mjs",
     "test:host": "node scripts/test-host.mjs",
     "test:live": "node scripts/test-live.mjs"
   },

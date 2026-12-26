@@ -4,11 +4,82 @@
 
 ## 选择验证方式
 
-- `npm test` 覆盖 JSON 和 SSE 协议、内容保护、失败策略、缓存、取消与设置页交互。
-- `node --test test/translation-quality.test.mjs` 对中英双向合成样本分别注入正确译文和语义反转的译文，核对定稿放行、错误拦截和上下文保护。生成质量需另用实际翻译模型评估。
-- `node --test test/dsh-prompt.test.mjs` 核对首轮纯文本翻译、校验失败后的审校重译、按需例句、术语筛选、超限报错、审校后复用初稿、三段式响应解析和代码围栏。
-- `npm run test:host` 在隔离的 Magpie 配置中验证插件加载和模型注册。
-- `npm run test:live -- provider/model` 使用模拟翻译服务和真实工作模型，验证 JSON、SSE 和工具调用。评估实际翻译质量时，另用[译文预览](translation.md)检查真实翻译结果。
+| 入口 | 翻译端 | 工作模型 | 可验证的内容 |
+| --- | --- | --- | --- |
+| `npm test` | 预设响应 | 模拟或跳过 | JSON、SSE、校验、缓存、取消、设置页 |
+| `npm run test:perf` | 预设译文 | 模拟 | 插件耗时、请求大小、分段和缓存复用 |
+| `npm run test:host` | 跳过 | 跳过 | 隔离的 Magpie 实例加载插件、注册模型 |
+| `npm run test:live -- provider/model` | 预设译文 | 真实 | 网关转发、流式回复、工具调用和结果回传 |
+| [译文预览](translation.md#核对译文) | 按配置调用，缓存或本地规则命中时跳过 | 跳过 | 实际发出的英文请求内容 |
+| [DeepSeek 双向抽测](#deepseek-翻译实测) | 真实 | 跳过 | 模型译文、插件校验和实际 Token 用量 |
+
+离线测试在进程内构造响应，无需运行本地大模型。代码中的 `deepseek-flash` 和官方 URL 也用于核对请求格式。离线用例通过率衡量插件对已列场景的处理，评估翻译准确率还需逐条核对模型输出。[模拟响应](../test/fixtures/translation.mjs) · [工作模型集成测试的翻译端](../test/fixtures/host.mjs)
+
+- `node --test test/translation-quality.test.mjs` 向校验器分别注入可接受的译文和人为改错的译文，检查误拦与漏检。
+- `node --test test/dsh-prompt.test.mjs` 检查直接翻译、术语筛选、失败后的审校重译和三段式响应解析。
+
+## DeepSeek 翻译实测
+
+### 双向抽测
+
+在仓库根目录运行以下示例。先通过环境变量 `DEEPSEEK_API_KEY` 提供自己的密钥。示例使用插件的翻译器向 DeepSeek 官方接口发送 4 条合成文本，每条最多重试 1 次，最多发送 8 次请求，按实际用量计费。只需检查中译英时，也可使用[译文预览](translation.md#核对译文)。
+
+```sh
+node --input-type=module <<'NODE'
+import { configuration } from "./src/config.mjs";
+import { createTranslator } from "./src/translator.mjs";
+
+const key = process.env.DEEPSEEK_API_KEY;
+if (!key) throw new Error("请先设置 DEEPSEEK_API_KEY");
+const config = await configuration({
+  translator: { model: "deepseek-flash", retries: 1, temperature: 0 },
+  cacheEntries: 0,
+});
+const samples = [
+  ["en", "修复后跑测试。"],
+  ["en", "提交前先跑测试，提交后也别自动推送。"],
+  ["zh", "I have committed but not pushed."],
+  ["zh", "I only staged the changes. I have neither committed nor pushed them."],
+];
+async function inspectResponse(url, options) {
+  const response = await fetch(url, options);
+  if (response.ok) {
+    const { choices, usage } = await response.clone().json();
+    console.log({ raw: choices?.[0]?.message?.content, tokens: usage?.total_tokens });
+  }
+  return response;
+}
+const translate = createTranslator(config, async () => key, inspectResponse, (event, data) => {
+  if (event === "translation_failure") console.log({ failure: data.reason });
+});
+for (const [direction, source] of samples) {
+  console.log({ direction, source });
+  try {
+    const result = await translate(source, direction, AbortSignal.timeout(125000));
+    console.log({ result });
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
+}
+NODE
+```
+
+按顺序检查四项语义：修复后执行测试、提交前测试且禁止自动推送、已提交但未推送、仅暂存且两项操作均未执行。逐条对照模型原文 `raw`、每次失败原因 `failure` 和插件放行的译文 `result`。任一样本最终失败时，脚本跑完其余样本后以非零状态退出。
+
+### 2026-12-26 实测记录
+
+已安装的 B 方案使用 `deepseek-flash` 直接翻译，校验失败后请求 DSH 审校重译。以下数据来自一次独立批测，包含 36 条中译英和 32 条英译中记录，含重复输入。上面的 4 条抽测只覆盖其中部分场景。
+
+| 阶段 | API 请求 | 通过本地校验 | 服务端报告的 Token |
+| --- | ---: | ---: | ---: |
+| 首次直接翻译 | 68 | 60 | 5,973 |
+| 审校重译 | 8 | 2 | 2,433 |
+| 合计 | 76 | 62 | 8,406 |
+
+76 次请求均返回 HTTP 200。最终 62/68（91.2%）通过插件校验。其余 6 条中，5 条触发语义限制校验，1 条触发数字校验。逐条复核这 6 条原始响应，均发现等义译文被误拦。例如“提交后也别自动推送”已译出 “don't automatically push after committing either”。
+
+“修复后跑测试”含标点变体共测了 3 次，均返回 “Run the tests after the fix.”。人工构造的 “Fix it.” 用于检查漏译时插件能否拦截。统计模型准确率时，应对全部样本独立判读，并单列插件误拦、漏检和服务错误。回放历史响应可复查规则，节省的 Token 只能按历史用量估算。
 
 ## 环境与原则
 
@@ -37,7 +108,7 @@
 ## 流式翻译回归
 
 - 在普通英文首句的句末空格后暂停上游输出。核对同段短句合并翻译，首段在空行后即可发出，旧模式设置均采用相同流程。
-- 在 DeepSeek 返回首个中文片段后暂停，确认客户端暂未收到该段译文。恢复流后核对段落顺序、缓存、空白和用量。模拟中断，确认半段译文被丢弃，重试耗尽后仅出现一次提示和原文。
+- 模拟 DeepSeek 在返回首个中文片段后暂停，确认客户端暂未收到该段译文。恢复流后核对段落顺序、缓存、空白和用量。模拟中断，确认半段译文被丢弃，重试耗尽后仅出现一次提示和原文。
 - 开启持久化后重载插件，回放超过 500 条用户输入，核对新增或修改的翻译次数。验证 JSON 和 SSE 回复还原、相同译文的分支冲突、受保护内容遮蔽和旧翻译版本隔离。
 - 编辑单条长消息的末尾与中间，核对相邻摘录变化时的重译范围、失败后的缓存状态与重启后的复用。
 - 模拟闲置过期与容量淘汰。在另一请求仍在翻译时清理所选会话，确认旧结果无法写回且其他会话仍可复用。
@@ -50,13 +121,13 @@
 
 ### 双向对话
 
-当前脚本核对本地问候零调用、授权对话两次调用和三段流式对话三次调用。下表记录优化前提交 `9f03ae9` 在 macOS arm64、Node.js 24.24.0 上的一次运行。每个场景预热 10 次，再测 100 次，按耗时升序取第 50 和第 95 个值。计时从插件收到请求到读完最后一个 SSE 事件，包含本地模拟服务处理，线上网络和模型生成耗时需另测。脚本核对译文、段落顺序、结束事件和调用次数，耗时仅供对比。
+下表记录提交 `208d05c` 在 macOS arm64、Node.js 24.24.0 上的一次运行。每个场景预热 10 次，再测 100 次，按耗时升序取第 50 和第 95 个值。计时从插件收到请求到读完最后一个 SSE 事件，包含本地模拟服务处理，线上网络和模型生成耗时需另测。
 
-| 场景 | 每轮翻译调用 | 请求体总字节 | 输入 Token | 模拟输出 Token | 合计 Token | P50 毫秒 | P95 毫秒 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| short · 普通问候 | 2 | 1,850 | 329 | 50 | 379 | 0.245 | 0.506 |
-| approval · 只分析、等确认再提交 | 2 | 2,523 | 478 | 68 | 546 | 0.194 | 0.435 |
-| stream · 检查项目状态、三段回复 | 4 | 3,884 | 689 | 109 | 798 | 0.277 | 0.493 |
+| 场景 | 每轮模拟翻译请求 | 请求体总字节 | P50 毫秒 | P95 毫秒 |
+| --- | ---: | ---: | ---: | ---: |
+| short · 普通问候 | 0 | 0 | 0.134 | 0.314 |
+| approval · 只分析、等确认再提交 | 2 | 983 | 0.229 | 0.354 |
+| stream · 检查项目状态、三段回复 | 3 | 1,559 | 0.284 | 0.491 |
 
 每轮包含中文输入译英和英文回复译中。三个场景均使用流式工作模型回复，省略会话 ID 以避免跨轮复用。当前基准用预设纯文本译文模拟直接翻译，核对首次调用使用精简提示词。请求体字节和 Token 仅统计翻译端，译文修订和重试会增加实际用量。
 
@@ -68,7 +139,7 @@
 npm run --silent test:perf -- --json | python3 scripts/count-benchmark.py /path/to/deepseek_v4_tokenizer.zip
 ```
 
-本次使用的 ZIP 的 SHA-256 为 `e7310d1dafe0a86d8a5629fe78a7c763760f651db9b8682718a1781dcd6fe495`。
+此前核对过的 ZIP 的 SHA-256 为 `e7310d1dafe0a86d8a5629fe78a7c763760f651db9b8682718a1781dcd6fe495`。离线分词估算仅用于比较提示词大小，实际用量以翻译服务返回的 `usage` 为准。
 
 ### 增量缓存回放
 

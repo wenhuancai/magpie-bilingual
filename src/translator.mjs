@@ -103,6 +103,15 @@ function adjacentContext(chunks, index, before) {
   };
 }
 
+// Only a fixed command name may guide an adjacent 暂存 phrase. Keep the
+// placeholder, arguments and all other protected content out of the glossary.
+function stagingContext(source, protectedText) {
+  return source.replace(PLACEHOLDER_REGEX, (token) => {
+    const command = /^\x60git[ \t]+(add|stash)(?:[ \t]+[^\x60\n]*)?\x60$/.exec(protectedText.expand(token));
+    return command ? " git " + command[1] + " " : " ";
+  });
+}
+
 // Stable indices are local to the source span. Both disk records and reusable
 // fragments must survive a new random placeholder prefix on the next request.
 function stableTranslation(source, translated) {
@@ -167,7 +176,7 @@ export function createTranslator(config, getKey, fetcher = fetch, report = () =>
     }
   }
   const { baseURL, model, temperature, chunkChars } = config.translator;
-  const recipe = JSON.stringify(["direct-chat-v1", promptRevision, baseURL, model, temperature, chunkChars]);
+  const recipe = JSON.stringify(["direct-chat-v2", promptRevision, baseURL, model, temperature, chunkChars]);
   const sessionTerms = new MemoryCache(config.cacheTTL, config.cacheEntries);
   let active = 0;
   const waiters = [];
@@ -326,10 +335,11 @@ export function createTranslator(config, getKey, fetcher = fetch, report = () =>
     const fragments = chunks.map((source, index) => {
       const prose = source.replace(PLACEHOLDER_REGEX, " ");
       if (!needsTranslation(prose, direction)) return { source };
+      const glossarySource = direction === "en" && prose.includes("暂存") ? stagingContext(source, protectedText) : prose;
       const input = {
         source,
         ...adjacentContext(chunks, index, before),
-        terms: terminology(direction, prose, preferences) || undefined,
+        terms: terminology(direction, glossarySource, preferences) || undefined,
       };
       const key = reuseFragments && fragmentId(input, protectedText, session, direction);
       return { source, prose, input, key };

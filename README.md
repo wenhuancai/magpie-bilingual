@@ -22,5 +22,6 @@ magpie plugin add github:wenhuancai/magpie-bilingual
 - [翻译与隐私](docs/translation.md) · Codex 对话翻译与审校，译文预览和数据处理
 - [配置参考](docs/configuration.md) · 自定义翻译服务、缓存、超时与重试
 - [开发与测试](docs/development.md) · 目录结构、构建命令、测试计划和历史资料
+- [DeepSeek 翻译实测](docs/test-plan.md#deepseek-翻译实测) · 双向抽测、校验误拦和 Token 用量
 
 v0.3.0 · 基于 [0xtaosu/magpie-bilingual](https://github.com/0xtaosu/magpie-bilingual) 开发

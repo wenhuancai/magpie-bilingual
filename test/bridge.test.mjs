@@ -72,6 +72,19 @@ async function fixture({ translate, upstream, config = {} } = {}) {
   };
 }
 
+test("the gateway receives Magpie's User-Agent without the caller's credentials", async () => {
+  const instance = await fixture();
+  await instance.request({}, {
+    "user-agent": "magpie/1.2.3",
+    authorization: "Bearer client-secret",
+    "x-api-key": "caller-key",
+  });
+  const { headers } = instance.calls.upstream[0];
+  assert.equal(headers.get("user-agent"), "magpie/1.2.3");
+  assert.equal(headers.get("authorization"), "Bearer magpie-bilingual");
+  assert.equal(headers.has("x-api-key"), false);
+});
+
 test("JSON roundtrip translates only user and assistant text", async () => {
   const instance = await fixture();
   const image = { type: "image", source: { type: "base64", data: "image-secret", media_type: "image/png" } };

@@ -149,7 +149,7 @@ export async function createBridge(options, getKey, { fetcher = fetch, logger = 
         "anthropic-version": request.headers.get("anthropic-version") || "2023-06-01",
         "x-bilingual-depth": "1", "x-bilingual-trace": trace,
       });
-      for (const name of ["anthropic-beta", "x-magpie-session"]) {
+      for (const name of ["user-agent", "anthropic-beta", "x-magpie-session"]) {
         const value = request.headers.get(name);
         if (value) headers.set(name, value);
       }

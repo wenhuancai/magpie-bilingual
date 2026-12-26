@@ -58,13 +58,35 @@
       <section class="card">
         <h2>翻译规则</h2>
         <div class="switches">
-          <label><input id="enabled" type="checkbox"><span><strong>启用双语翻译</strong><small>启用后，翻译模型会对每段文字进行初译和审校，校验通过后显示定稿。</small></span></label>
+          <label><input id="enabled" type="checkbox"><span><strong>启用双语翻译</strong><small>默认直接翻译。译文未通过本地校验时，插件会在重试时请求模型审校重译。</small></span></label>
         </div>
         <div id="direction-group" class="switches sub-switches">
           <label><input id="input-translation" type="checkbox"><span><strong>中文输入译为英文</strong><small>发送前将提问中的中文译为英文；若翻译失败则中止发送，避免原文误发。</small></span></label>
           <label><input id="output-translation" type="checkbox"><span><strong>模型回复译回中文</strong><small>将模型回复的自然语言译为简体中文；若翻译暂不可用则显示原文并附提示。</small></span></label>
         </div>
         <p id="direction-hint" class="hint warn-hint" hidden>两个翻译方向均未勾选，当前不会执行任何翻译。</p>
+
+        <details id="diagnostics">
+          <summary>今日运行统计</summary>
+          <div class="toolbar stats-toolbar">
+            <small id="stats-status" role="status"></small>
+            <button type="button" id="refresh-stats">刷新统计</button>
+          </div>
+          <div id="stats-body" hidden>
+            <dl class="stats-grid">
+              <div><dt>输入处理</dt><dd id="stats-input"></dd></div>
+              <div><dt>模型首个内容</dt><dd id="stats-model"></dd></div>
+              <div><dt>首段中文</dt><dd id="stats-first"></dd></div>
+              <div><dt>翻译缓存命中率</dt><dd id="stats-hit"></dd></div>
+              <div><dt>英文历史恢复率</dt><dd id="stats-history"></dd></div>
+              <div><dt>重试占比</dt><dd id="stats-retry"></dd></div>
+            </dl>
+            <div class="stats-row"><span>翻译调用</span><span id="stats-calls"></span></div>
+            <div class="stats-row"><span>翻译 Token</span><span id="stats-tokens"></span></div>
+            <div class="stats-row"><span>预估费用</span><span id="stats-cost"></span></div>
+            <p id="stats-error" hidden></p>
+          </div>
+        </details>
 
         <details id="advanced">
           <summary>高级与调试</summary>

@@ -83,9 +83,11 @@ function claims(text, language) {
   // Keep the comma in “if X, do Y”, but start a new scope at an
   // alternative branch or a second instruction with its own approval gate.
   const clauses = text.replaceAll("’", "'")
+    // In “I have committed but not pushed”, the second verb shares “have”.
+    .replace(/\b((?:I|we)(?: have|'ve) \w+ed,? but) not (?=\w+ed\b)/gi, "$1 have not ")
     .replace(/(除非[^，,。；\n]+)[，,]\s*否则/g, "$1，")
     .split(
-      /[。.!！;；\n]|\b(?:but(?! to)|however)\b|但是|但(?!凡)|[，,]\s*(?=否则|otherwise\b|等(?:待)?(?:我|你|用户)|wait for\b)/i,
+      /[。.!！;；\n]|\b(?:but(?! to)|however)\b|但是|但(?!凡)|[，,]\s*(?=否则|失败就|otherwise\b|等(?:待)?(?:我|你|用户)|wait for\b)/i,
     );
   for (const clause of clauses) {
     let previous = 0;
@@ -111,11 +113,12 @@ function claims(text, language) {
       const guarded = gate && kind === "forbidden" && NEGATIVE_CONDITION.test(clause);
       const effective = guarded ? undefined : kind;
       const necessary = Boolean(guarded) || /只有|仅当|仅在|才(?:能|可|允许)|\bonly\b|\bmust (?:pass|succeed) before\b/i.test(clause);
+      const afterSuccess = /(?:通过|成功)后再|\bafter\b.*\b(?:pass|succeed)\w*/i.test(clause);
       const explicitGate = /只有|仅当|仅在|才(?:能|可|允许)|\bonly\b.*\bif\b/i.test(clause);
       if (!result.has(action)) result.set(action, []);
       const capability = /\bcan\b|可以/i.test(gap);
       const state = !kind && !gate ? actionState(gap, match[0], suffix) : undefined;
-      result.get(action).push({ kind: effective, gate, necessary, explicitGate, capability, state, question: /[?？]/.test(clause) });
+      result.get(action).push({ kind: effective, gate, necessary, afterSuccess, explicitGate, capability, state, question: /[?？]/.test(clause) });
     }
   }
   return result;
@@ -133,7 +136,8 @@ function agrees(source, target) {
   if (source.gate !== target.gate) return false;
   if (source.explicitGate && !target.necessary && target.gate === "approved") return false;
   if (source.gate && !source.kind && target.kind === "required") return false;
-  if (["success", "failure", "conditional"].includes(source.gate) && source.necessary !== target.necessary) return false;
+  if (["success", "failure", "conditional"].includes(source.gate) && source.necessary !== target.necessary
+    && !(source.afterSuccess && target.afterSuccess && !source.necessary)) return false;
   if (source.kind === target.kind) return true;
   if (source.kind === "possible") return target.capability && target.kind === "allowed";
   if (source.kind === "allowed" && target.kind === "possible") return source.capability;

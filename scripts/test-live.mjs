@@ -61,7 +61,7 @@ try {
     const response = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
       method: "POST",
       headers: { authorization: "Bearer magpie-bilingual-live-test", "content-type": "application/json", "anthropic-version": "2023-06-01" },
-      body: JSON.stringify({ model: "bilingual/test", max_tokens: 64, stream, messages: [{ role: "user", content: "你好" }] }),
+      body: JSON.stringify({ model: "bilingual/test", max_tokens: 64, stream, messages: [{ role: "user", content: "你好朋友" }] }),
       signal: AbortSignal.timeout(60000),
     });
     const text = await response.text();

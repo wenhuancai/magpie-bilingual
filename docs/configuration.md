@@ -42,7 +42,7 @@ magpie provider models bilingual all
 | `catalogPort` | `34827` | 宿主内置设置页的本机端口，MAGPIE 可为插件分配其他端口 |
 | `gateway` | 自动读取本地端口 | 仅允许回环 IP（如 `http://127.0.0.1:端口`） |
 | `timeoutMs` | `120000` | 整个请求（含流与翻译）的总时限 |
-| `maxTextChars` | `100000` | 单文本块最大字符数 |
+| `maxTextChars` | `100000` | 单文本块最大字符数，输入译英时跳过完整的 Codex 上下文前缀 |
 | `maxBodyBytes` | `20971520` | JSON 请求/响应体上限（含图片，约 20 MB） |
 | `cacheTTL` / `cacheEntries` | `1800000` / `256` | 内存缓存有效期（毫秒）和普通内存缓存条数。任一设为 `0` 时同时关闭内存和持久化复用 |
 | `persistentCache` | `false` | 保存同一会话的译文和英文回复，详见[缓存与清理](translation.md#并发与缓存) |
@@ -54,8 +54,8 @@ magpie provider models bilingual all
 | `translator.model` | 设置页预填 `deepseek-flash` | 翻译模型名称 |
 | `translator.trustedOrigins` | `["https://api.deepseek.com"]` | 允许出站的 HTTPS origin 白名单 |
 | `translator.timeoutMs` | `60000` | 单次翻译调用时限 |
-| `translator.retries` | `1` | 每个待译分块的额外重试次数，上限 `3`。格式与语义校验失败时携带纠错提示，HTTP 429 和 5xx 可重试 |
-| `translator.concurrency` | `3` | 翻译请求的并发上限（1–16）。流式回复按原顺序输出，设为 1 可逐段串行翻译 |
+| `translator.retries` | `1` | 每个待译分块的额外重试次数，上限 `3`。译文校验失败时改用带纠错提示的审校重译。设为 `0` 时关闭重试和审校重译。HTTP 429 和 5xx 可重试，按 Retry-After 等待。等待时间达到单次翻译时限时直接返回错误 |
+| `translator.concurrency` | `3` | 长输入分块和流式输出共用的并发上限（1–16）。按原顺序组装，设为 1 可串行翻译 |
 | `translator.chunkChars` | `2000` | 长文本切块大小（自动避开占位符边界） |
 | `translator.temperature` | `0` | 翻译采样温度 |
-| `translator.pricePerMillion` | `{ input: 0, output: 0 }` | 每百万 token 单价估算（仅用于 `info` 日志统计） |
+| `translator.pricePerMillion` | `{ input: 0, output: 0 }` | 每百万 token 单价估算（今日运行统计与 `info` 日志使用配置的单价单位） |

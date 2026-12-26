@@ -75,15 +75,21 @@ function markdownShape(text, fenceTokens) {
   return shape.join("\n");
 }
 
-function checkDirection(source, result, direction) {
+function checkDirection(source, result, direction, numericTokens) {
   const directional = direction === "en" ? /(?:复制|拷贝|移动|迁移|重命名|改名|替换|从)[^，。；\n]{0,160}(?:到|至|为|成)/
     : /\b(?:copy|move|rename|replace|migrate|from)\b[^.;\n]{0,160}\b(?:to|into|with|as)\b/i;
   if (!directional.test(source)) return;
   const tokens = source.match(/__BP_[a-f0-9]+_\d+__/g) ?? [];
   if (tokens.length < 2) return;
   const translated = result.match(/__BP_[a-f0-9]+_\d+__/g) ?? [];
-  const reversed = direction === "en" ? /__BP_[a-f0-9]+_\d+__\s+from\s+__BP_/i : /__BP_[a-f0-9]+_\d+__\s*从\s*__BP_/;
-  if (tokens.some((token, i) => token !== translated[i]) || reversed.test(result)) {
+  // “in FILE from 30 to 60” includes a file before the numeric range.
+  const reversed = direction === "en" ? /__BP_[a-f0-9]+_\d+__\s+from\s+(__BP_[a-f0-9]+_\d+__)/gi
+    : /__BP_[a-f0-9]+_\d+__\s*从\s*(__BP_[a-f0-9]+_\d+__)/g;
+  const flipped = [...result.matchAll(reversed)].some(([, token]) => {
+    const index = tokens.indexOf(token);
+    return numericTokens.has(tokens[index - 1]) || !numericTokens.has(token) || !numericTokens.has(tokens[index + 1]);
+  });
+  if (tokens.some((token, i) => token !== translated[i]) || flipped) {
     throw new Error("BILINGUAL_DIRECTION_MISMATCH");
   }
 }
@@ -119,13 +125,15 @@ export function checkTranslation(source, result, direction, sourceNatural, natur
       if (actual.get(token) !== bound) throw new Error("BILINGUAL_NUMBER_MISMATCH");
     }
   }
-  checkDirection(source, result, direction);
+  checkDirection(source, result, direction, numericTokens);
   checkObjects(source, result, numericTokens);
   checkRestrictions(prose, natural.replace(/[*_]/g, ""), direction);
 }
 
 export const RETRY_HINTS = {
-  BILINGUAL_INVALID_REVIEW: "Return translation, review and final as three complete XML sections in order. For an unchanged draft use OK in review and = in final.",
+  BILINGUAL_INVALID_TRANSLATION: "Translate the entire source. Omit JSON wrappers, fences, context and labels from the translation.",
+  BILINGUAL_EXTRA_CONTEXT: "Translate only the single source line. Keep the translation on one line and omit surrounding context.",
+  BILINGUAL_INVALID_REVIEW: "Return translation, review and final in order. Write the full translated text in final this time, even for an unchanged draft.",
   BILINGUAL_CONSTRAINT_MISMATCH: "Keep actions, approval timing, conditions, permissions and negations exact. Distinguish planned from completed work. Never add actions to a short reply.",
   BILINGUAL_DIRECTION_MISMATCH: "Keep each source and destination in order. Translate operations as from SOURCE to DESTINATION.",
   BILINGUAL_MARKDOWN_MISMATCH: "Restore the exact source headings, list markers, checkbox states, emphasis, code block order, table structure and links.",

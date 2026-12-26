@@ -36,7 +36,7 @@ test("classic page script initializes providers and saved switches", async () =>
   assert.equal(node("save").disabled, false);
 });
 
-async function settingsPage(catalog, syncModels = async () => true) {
+async function settingsPage(catalog, syncModels = async () => true, stats) {
   const nodes = new Map();
   const makeElement = () => {
     const listeners = new Map();
@@ -86,7 +86,7 @@ async function settingsPage(catalog, syncModels = async () => true) {
         }),
         set: async (next) => { savedPayload = next; return next; },
       },
-      catalog, syncModels,
+      catalog, syncModels, stats,
       read: async () => [{ id: "codex", name: "Codex" }, { id: "anthropic", name: "Anthropic" }],
     },
   });
@@ -94,6 +94,30 @@ async function settingsPage(catalog, syncModels = async () => true) {
 
   return { node, saved: () => savedPayload };
 }
+
+test("diagnostics load on demand and recover after a failed refresh", async () => {
+  let calls = 0;
+  const { node } = await settingsPage(undefined, undefined, async () => {
+    if (++calls === 2) throw new Error("offline");
+    return { averageInputMs: 12, averageModelMs: 1000, averageFirstMs: 2250, hitRate: 0, historyRate: null,
+      retryRate: 10, calls: 10, failures: 1, fallbacks: 0, reported: 9, promptTokens: 150, completionTokens: 50,
+      priced: 9, estimatedCost: 0.0001, lastError: { code: "BILINGUAL_TRANSLATOR_HTTP_429", at: Date.now() } };
+  });
+  assert.equal(calls, 0);
+  node("diagnostics").open = true;
+  node("diagnostics").dispatch("toggle");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(node("stats-hit").textContent, "0%");
+  assert.equal(node("stats-history").textContent, "—");
+  assert.equal(node("stats-first").textContent, "2.25 秒");
+  assert.match(node("stats-error").textContent, /翻译服务 429/);
+  for (const hidden of [true, false]) {
+    node("refresh-stats").dispatch("click");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(node("stats-body").hidden, hidden);
+    assert.equal(node("refresh-stats").disabled, false);
+  }
+});
 
 test("settings page links master switch, preview notice, route tabs, and dirty save flow", async () => {
   const { node, saved } = await settingsPage();

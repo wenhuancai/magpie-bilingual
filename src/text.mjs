@@ -3,17 +3,60 @@ import { randomBytes, createHash } from "node:crypto";
 export const hasChinese = (text) => /\p{Script=Han}/u.test(text);
 export const digest = (text) => createHash("sha256").update(text).digest("hex");
 
+const PRODUCT_NAMES = /\b(?:GitHub|GitLab|Git|React(?: Native)?|Vue|Docker|Node\.js|JavaScript|TypeScript|Python|Linux|Windows|macOS|OpenAI|Codex|Magpie|DeepSeek(?: Flash)?|npm|pnpm|Bun|Rust|Kubernetes|Redis|SQLite|Markdown)\b/g;
+
+export function needsTranslation(text, direction) {
+  if (direction === "en") return hasChinese(text);
+  if (!/[a-zA-Z]{2}/.test(text)) return false;
+  return !hasChinese(text) || /[a-zA-Z]/.test(text.replace(PRODUCT_NAMES, ""));
+}
+
+const GREETINGS = {
+  en: new Map([["你好", "Hello"], ["您好", "Hello"], ["谢谢", "Thank you"], ["谢谢你", "Thank you"], ["非常感谢", "Thank you very much"]]),
+  zh: new Map([["hello", "你好"], ["hi", "你好"], ["thanks", "谢谢"], ["thank you", "谢谢"], ["thank you very much", "非常感谢"]]),
+};
+
+export function localGreeting(text, direction) {
+  const source = text.trim();
+  if (source.length > 20 || /^(?: {4}|\t)/m.test(text)) return;
+  const phrase = source.replace(/[。.!！]$/, "");
+  const result = GREETINGS[direction].get(phrase.toLowerCase());
+  if (!result) return;
+  const mark = direction === "en" ? source.slice(phrase.length).replace("。", ".").replace("！", "!")
+    : source.slice(phrase.length).replace(".", "。").replace("!", "！");
+  return text.replace(source, result + mark);
+}
+
 // Codex can prepend several context records to one user text block. Exclude
 // that prefix from the translation cache key even if its cwd or date changes.
-const CODEX_CONTEXT = /# AGENTS\.md instructions for [^\r\n]+\r?\n\s*<INSTRUCTIONS>[\s\S]*?<\/INSTRUCTIONS>|<environment_context>[\s\S]*?<\/environment_context>|<turn_aborted>[\s\S]*?<\/turn_aborted>/g;
+export const AGENTS_HEADER = /# AGENTS\.md instructions(?: for [^\r\n]+|[ \t]*)\r?\n/;
+const CODEX_CONTEXT = new RegExp([
+  AGENTS_HEADER.source + /\s*<INSTRUCTIONS>[\s\S]*?<\/INSTRUCTIONS>/.source,
+  /<environment_context>[\s\S]*?<\/environment_context>/.source,
+  /<turn_aborted>[\s\S]*?<\/turn_aborted>/.source,
+  /<system-reminder>[\s\S]*?<\/system-reminder>/.source,
+].join("|"), "g");
 const CONTEXT_PREFIX = new RegExp("\\s*(?:" + CODEX_CONTEXT.source + ")(?:[ \\t]*\\r?\\n)*", "y");
 
-export function inputSource(text) {
-  if (!/^\s*(?:# AGENTS\.md|<)/.test(text)) return text;
+function contextEnd(text) {
+  if (!/^\s*(?:# AGENTS\.md|<)/.test(text)) return 0;
   let start = 0;
   CONTEXT_PREFIX.lastIndex = 0;
   while (CONTEXT_PREFIX.test(text)) start = CONTEXT_PREFIX.lastIndex;
-  return text.slice(start);
+  return start;
+}
+
+export function inputSource(text) {
+  return text.slice(contextEnd(text));
+}
+
+// History may ignore a refreshed environment, but edits to rules and quoted
+// examples must still distinguish conversation branches.
+export function historySource(text) {
+  const end = contextEnd(text);
+  if (!end) return text;
+  return text.slice(0, end).replace(CODEX_CONTEXT, (record) =>
+    record.startsWith("<environment_context>") ? "<environment_context/>" : record) + text.slice(end);
 }
 
 // Sequential protection rules ordered from largest structural blocks to inline technical tokens.
@@ -21,7 +64,7 @@ const BLOCK_RULES = [
   // A context record embedded in prose or a code fence stays in place.
   CODEX_CONTEXT,
   // PEM keys and system/command XML tags
-  /-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----|<(system-reminder|local-command-stdout|local-command-stderr)>[\s\S]*?<\/\1>/g,
+  /-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----|<(local-command-stdout|local-command-stderr)>[\s\S]*?<\/\1>/g,
   // Protect pasted fences even when the opener follows prose. A closer may
   // be indented, longer than the opener or on the very next line.
   /(\x60{3,})(?!\x60)[^\x60\n]*\n[\s\S]*?(?:^[ \t]*\1\x60*[ \t]*(?=\r?$)|(?![\s\S]))|(~{3,})(?!~)[^\n]*\n[\s\S]*?(?:^[ \t]*\2~*[ \t]*(?=\r?$)|(?![\s\S]))|\x60+[^\x60\n]+\x60+/gm,

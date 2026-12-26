@@ -1,12 +1,19 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { inputSource, protect, splitText, hasChinese, digest, MemoryCache } from "./text.mjs";
+import { inputSource, protect, splitText, hasChinese, needsTranslation, localGreeting, digest, MemoryCache } from "./text.mjs";
 import { terminology, rememberTerms, checkTranslation, RETRY_HINTS } from "./translation-rules.mjs";
-import { finalTranslation, promptRevision, translationMessages } from "./dsh-prompt.mjs";
+import { directMessages, finalTranslation, promptRevision, reviewMessages } from "./dsh-prompt.mjs";
 import { readFrames } from "./protocol.mjs";
 import { translationCache } from "./translation-cache.mjs";
 
 const PLACEHOLDER_REGEX = /__BP_[a-f0-9]+_\d+__/g;
 const MAX_RESPONSE_BYTES = 1024 * 1024;
+
+function retryDelay(header) {
+  if (!header) return 0;
+  if (/^\d+$/.test(header)) return Number(header) * 1000;
+  const date = Date.parse(header);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : 0;
+}
 
 async function readTranslation(response, signal, stream) {
   if (!stream || !response.headers.get("content-type")?.includes("text/event-stream")) {
@@ -18,7 +25,7 @@ async function readTranslation(response, signal, stream) {
   let translated = "";
   let finish;
   let usage;
-  // The three-section response can span thousands of small SSE frames. Bound
+  // A translation can span thousands of small SSE frames. Bound
   // both the transport (including framing) and the assembled text.
   let bytes = 0;
   for await (const frame of readFrames(response.body, signal, MAX_RESPONSE_BYTES, 8 * MAX_RESPONSE_BYTES)) {
@@ -44,11 +51,28 @@ async function readTranslation(response, signal, stream) {
   throw new Error("BILINGUAL_SSE_TRUNCATED");
 }
 
-function needsTranslation(text, direction) {
-  return direction === "en" ? hasChinese(text) : /[a-zA-Z]{2}/.test(text);
-}
-
-function validateChunkTranslation(chunk, translated, direction, { numericTokens, fenceTokens }) {
+function validateChunkTranslation(chunk, translated, direction, protectedText, context = {}) {
+  const { numericTokens, fenceTokens, grouped } = protectedText;
+  // JSON and code fences in the original have already been masked. Reject
+  // model-added wrappers before they can reach either the caller or the cache.
+  if (/^\s*(?:\{\s*"|\x60{3}|~{3})/.test(translated)) {
+    throw new Error("BILINGUAL_INVALID_TRANSLATION");
+  }
+  if ((context.before || context.after) && /^\s*(?:Context: \{|Text:\s*\r?\n)/i.test(translated)) {
+    throw new Error("BILINGUAL_EXTRA_CONTEXT");
+  }
+  if (grouped) {
+    const sources = chunk.split("\n\n");
+    const outputs = translated.trim().split(/\r?\n[ \t]*\r?\n/);
+    if (outputs.length !== sources.length || outputs.some((part) => /[\r\n]/.test(part))) {
+      throw new Error("BILINGUAL_PARAGRAPH_MISMATCH");
+    }
+    return sources.map((source, index) => validateChunkTranslation(source, outputs[index], direction,
+      { numericTokens, fenceTokens })).join("\n\n");
+  }
+  if ((context.before || context.after) && !/[\r\n]/.test(chunk.trim()) && /[\r\n]/.test(translated.trim())) {
+    throw new Error("BILINGUAL_EXTRA_CONTEXT");
+  }
   const sourceTokens = chunk.match(PLACEHOLDER_REGEX) ?? [];
   const resultTokens = translated.match(PLACEHOLDER_REGEX) ?? [];
   const actual = new Set(resultTokens);
@@ -71,10 +95,10 @@ function validateChunkTranslation(chunk, translated, direction, { numericTokens,
   return natural;
 }
 
-function adjacentContext(chunks, index) {
+function adjacentContext(chunks, index, before) {
   const excerpt = (text) => text?.replace(PLACEHOLDER_REGEX, "[…]");
   return {
-    before: excerpt(chunks[index - 1])?.slice(-240),
+    before: excerpt(chunks[index - 1])?.slice(-240) ?? before,
     after: excerpt(chunks[index + 1])?.slice(0, 240),
   };
 }
@@ -87,10 +111,10 @@ function stableTranslation(source, translated) {
   return translated.replace(PLACEHOLDER_REGEX, (token) => "__BP_0_" + indices.get(token) + "__");
 }
 
-function readTranslationEntry(source, stored, direction, protectedText) {
+function readTranslationEntry(source, stored, direction, protectedText, context) {
   const tokens = source.match(PLACEHOLDER_REGEX) ?? [];
   const text = stored.replace(/__BP_0_(\d+)__/g, (token, index) => tokens[Number(index)] ?? token);
-  const natural = validateChunkTranslation(source, text, direction, protectedText);
+  const natural = validateChunkTranslation(source, text, direction, protectedText, context);
   return { text, natural };
 }
 
@@ -143,7 +167,7 @@ export function createTranslator(config, getKey, fetcher = fetch, report = () =>
     }
   }
   const { baseURL, model, temperature, chunkChars } = config.translator;
-  const recipe = JSON.stringify(["dsh-chat-v4", promptRevision, baseURL, model, temperature, chunkChars]);
+  const recipe = JSON.stringify(["direct-chat-v1", promptRevision, baseURL, model, temperature, chunkChars]);
   const sessionTerms = new MemoryCache(config.cacheTTL, config.cacheEntries);
   let active = 0;
   const waiters = [];
@@ -165,14 +189,17 @@ export function createTranslator(config, getKey, fetcher = fetch, report = () =>
   }
 
   async function complete(key, signal, direction, input, stream, parse) {
-    let retry;
+    // Only a failed output check switches to review. Transport retries keep
+    // the current prompt and share the same per-fragment retry budget.
+    let reviewHint;
     let attempt = 0;
     while (true) {
       signal.throwIfAborted();
       const timeout = AbortSignal.any([signal, AbortSignal.timeout(config.translator.timeoutMs)]);
       const started = Date.now();
+      let receivedTranslation = false;
       try {
-        report("translation_call");
+        report("translation_call", { retry: attempt > 0 });
         const response = await fetcher(`${config.translator.baseURL}/chat/completions`, {
           method: "POST",
           signal: timeout,
@@ -185,16 +212,19 @@ export function createTranslator(config, getKey, fetcher = fetch, report = () =>
             ...(stream ? { stream_options: { include_usage: true } } : {}),
             ...(new URL(config.translator.baseURL).origin === "https://api.deepseek.com"
               && config.translator.model === "deepseek-flash" ? { thinking: { type: "disabled" } } : {}),
-            messages: translationMessages(direction, { ...input, retry }),
+            messages: reviewHint ? reviewMessages(direction, { ...input, retry: reviewHint })
+              : directMessages(direction, input),
           }),
         });
         if (!response.ok) {
           await response.body?.cancel();
           const error = new Error(`BILINGUAL_TRANSLATOR_HTTP_${response.status}`);
           error.retryable = response.status === 429 || response.status >= 500;
+          error.retryAfterMs = retryDelay(response.headers.get("retry-after"));
           throw error;
         }
         const { translated, finish, usage } = await readTranslation(response, timeout, stream);
+        receivedTranslation = true;
         const promptTokens = Math.max(0, Number(usage?.prompt_tokens) || 0);
         const completionTokens = Math.max(0, Number(usage?.completion_tokens) || 0);
         report("translation_usage", {
@@ -207,15 +237,23 @@ export function createTranslator(config, getKey, fetcher = fetch, report = () =>
         if (typeof translated !== "string" || !translated.trim() || (finish != null && finish !== "stop")) {
           throw new Error("BILINGUAL_INVALID_TRANSLATION");
         }
-        const result = parse(translated);
+        const result = parse(reviewHint ? finalTranslation(translated) : translated);
         report("translation_success", { latencyMs: Date.now() - started });
         return result;
-      } catch (error) {
-        report("translation_failure", { latencyMs: Date.now() - started });
+      } catch (cause) {
+        const latencyMs = Date.now() - started;
         signal.throwIfAborted();
-        if (error.retryable === false || attempt === config.translator.retries) throw error;
-        if (Object.hasOwn(RETRY_HINTS, error.message)) retry = RETRY_HINTS[error.message];
-        await delay(100 * 2 ** attempt, undefined, { signal });
+        let error = cause;
+        if (timeout.aborted) error = new Error("BILINGUAL_TRANSLATOR_TIMEOUT");
+        else if (cause instanceof SyntaxError) error = new Error("BILINGUAL_INVALID_TRANSLATION");
+        else if (!/^BILINGUAL_[A-Z0-9_]+$/.test(cause?.message)) error = new Error("BILINGUAL_TRANSLATOR_NETWORK");
+        report("translation_failure", { latencyMs, reason: error.message });
+        const wait = Math.max(100 * 2 ** attempt, error.retryAfterMs ?? 0);
+        if (error.retryable === false || error.message === "BILINGUAL_PARAGRAPH_MISMATCH" || attempt === config.translator.retries
+          || error.retryAfterMs >= config.translator.timeoutMs) throw error;
+        if (receivedTranslation && Object.hasOwn(RETRY_HINTS, error.message)) reviewHint = RETRY_HINTS[error.message];
+        if (error.message === "BILINGUAL_EXTRA_CONTEXT") input = { source: input.source, terms: input.terms };
+        await delay(wait, undefined, { signal });
         attempt++;
       }
     }
@@ -223,9 +261,8 @@ export function createTranslator(config, getKey, fetcher = fetch, report = () =>
 
   async function translateChunk(input, direction, key, signal, stream, protectedText) {
     const { source } = input;
-    return complete(key, signal, direction, input, stream, (response) => {
-      const text = finalTranslation(response);
-      const natural = validateChunkTranslation(source, text, direction, protectedText);
+    return complete(key, signal, direction, input, stream, (text) => {
+      const natural = validateChunkTranslation(source, text, direction, protectedText, input);
       const prefix = source.match(/^\s*/)[0];
       const suffix = source.match(/\s*$/)[0];
       return { text: prefix + text.trim() + suffix, natural };
@@ -283,7 +320,7 @@ export function createTranslator(config, getKey, fetcher = fetch, report = () =>
     return cacheId(identity, session, direction + "-fragment");
   }
 
-  async function prepareFragments(protectedText, direction, session, preferences, version, id) {
+  async function prepareFragments(protectedText, direction, session, preferences, version, id, before) {
     const chunks = splitText(protectedText.masked, chunkChars);
     const reuseFragments = id && version !== null && chunks.length > 1;
     const fragments = chunks.map((source, index) => {
@@ -291,7 +328,7 @@ export function createTranslator(config, getKey, fetcher = fetch, report = () =>
       if (!needsTranslation(prose, direction)) return { source };
       const input = {
         source,
-        ...adjacentContext(chunks, index),
+        ...adjacentContext(chunks, index, before),
         terms: terminology(direction, prose, preferences) || undefined,
       };
       const key = reuseFragments && fragmentId(input, protectedText, session, direction);
@@ -302,54 +339,85 @@ export function createTranslator(config, getKey, fetcher = fetch, report = () =>
     return { fragments, entries };
   }
 
-  async function runTranslation(protectedText, direction, signal, session, streaming, id, version) {
+  async function runTranslation(protectedText, direction, signal, session, streaming, id, version, context) {
     const termKey = version + ":" + session;
     const preferences = new Map(session ? sessionTerms.get(termKey) : undefined);
-    const { fragments, entries } = await prepareFragments(protectedText, direction, session, preferences, version, id);
+    const { fragments, entries } = await prepareFragments(protectedText, direction, session, preferences, version, id, context.before);
     const updates = new Map();
     const stream = streaming && direction === "zh" && new URL(baseURL).origin === "https://api.deepseek.com";
-    const outputs = [];
-    let apiKey;
-    for (const part of fragments) {
-      signal.throwIfAborted();
+    let keyPromise;
+    async function request(input, requestSignal) {
+      report("cache_miss");
+      await acquire(requestSignal);
+      try {
+        keyPromise ??= getKey();
+        const apiKey = await keyPromise;
+        if (!apiKey || !model) throw new Error("BILINGUAL_TRANSLATOR_NOT_CONFIGURED");
+        return await translateChunk(input, direction, apiKey, requestSignal, stream, protectedText);
+      } finally { release(); }
+    }
+
+    const inFlight = new Map();
+    async function processFragment(part, requestSignal) {
       const { source, input, prose } = part;
-      if (!input) {
-        outputs.push(source);
-        continue;
-      }
+      if (!input) return { text: source };
       // An earlier fragment may have established a preferred local term.
-      if (direction === "zh" && outputs.length && preferences.size) {
+      if (direction === "zh" && preferences.size) {
         const terms = terminology(direction, prose, preferences) || undefined;
         if (terms !== input.terms) {
           input.terms = terms;
           if (part.key) part.key = fragmentId(input, protectedText, session, direction);
         }
       }
+      if (part.key && inFlight.has(part.key)) await inFlight.get(part.key);
       const stored = updates.get(part.key) ?? entries.get(part.key)?.masked;
       let result;
       if (stored) {
         try {
-          result = readTranslationEntry(source, stored, direction, protectedText);
+          result = readTranslationEntry(source, stored, direction, protectedText, input);
           report("cache_hit");
         } catch {
           report("cache_storage_failure");
         }
       }
       if (!result) {
-        report("cache_miss");
-        await acquire(signal);
-        try {
-          apiKey ??= await getKey();
-          if (!apiKey || !model) throw new Error("BILINGUAL_TRANSLATOR_NOT_CONFIGURED");
-          result = await translateChunk(input, direction, apiKey, signal, stream, protectedText);
-        } finally { release(); }
+        const task = request(input, requestSignal);
+        if (part.key) inFlight.set(part.key, task);
+        result = await task;
+        inFlight.delete(part.key);
         if (part.key) updates.set(part.key, stableTranslation(source, result.text));
       }
-      outputs.push(result.text);
-      if (direction === "en") rememberTerms(preferences, result.natural, prose);
-      else rememberTerms(preferences, prose, result.natural);
+      if (direction === "zh") rememberTerms(preferences, prose, result.natural);
+      return result;
     }
-    const masked = outputs.join("");
+
+    // Input terms depend only on source text. Learn preferences in source
+    // order once all workers succeed. Output chunks use prior terms immediately.
+    const results = [];
+    const workers = direction === "en" ? Math.min(fragments.length, config.translator.concurrency) : 1;
+    const stop = workers > 1 ? new AbortController() : undefined;
+    const requestSignal = stop ? AbortSignal.any([signal, stop.signal]) : signal;
+    let next = 0;
+    async function worker() {
+      while (next < fragments.length) {
+        requestSignal.throwIfAborted();
+        const index = next++;
+        results[index] = await processFragment(fragments[index], requestSignal);
+      }
+    }
+    try {
+      if (workers === 1) await worker();
+      else await Promise.all(Array.from({ length: workers }, worker));
+    } catch (error) {
+      stop?.abort(error);
+      throw error;
+    }
+    if (direction === "en") {
+      results.forEach(({ natural }, index) => {
+        if (natural) rememberTerms(preferences, natural, fragments[index].prose);
+      });
+    }
+    const masked = results.map(({ text }) => text).join("");
     const translated = protectedText.restore(masked);
     signal.throwIfAborted();
     const entry = { value: translated, expires: Date.now() + config.cacheTTL };
@@ -376,15 +444,20 @@ export function createTranslator(config, getKey, fetcher = fetch, report = () =>
     return digest(recipe + ":" + session + ":" + direction + ":" + text);
   }
 
-  async function translate(original, direction, signal, session = "", streaming = false, batch, expected) {
+  async function translate(original, direction, signal, session = "", streaming = false, context = {}) {
+    const { batch, expected, before, grouped } = context;
     signal.throwIfAborted();
-    if (original.length > config.maxTextChars) throw new Error("BILINGUAL_TEXT_TOO_LARGE");
     const text = direction === "en" ? inputSource(original) : original;
+    if (text.length > config.maxTextChars) throw new Error("BILINGUAL_TEXT_TOO_LARGE");
     if (!needsTranslation(text, direction)) return original;
+    const local = localGreeting(text, direction);
+    if (local) return original.slice(0, original.length - text.length) + local;
     if (/^\s*[\[{]/.test(text)) {
       try { JSON.parse(text); return original; } catch { /* Markdown or prose starting with a bracket. */ }
     }
-    const id = enabled && session && (batch?.ids.get(text) ?? cacheId(text, session, direction));
+    const id = enabled && session && (batch?.ids.get(text) ?? (before || grouped
+      ? cacheId(JSON.stringify([text, before, grouped]), session, direction + "-paragraph")
+      : cacheId(text, session, direction)));
     const snapshot = id && (batch ?? await lookup(session, [id], false, [], expected));
     signal.throwIfAborted();
     const version = snapshot?.version;
@@ -395,11 +468,12 @@ export function createTranslator(config, getKey, fetcher = fetch, report = () =>
     let protectedText;
     if (!entry?.value) {
       protectedText = protect(text);
+      protectedText.grouped = grouped;
       if (!needsTranslation(protectedText.plain, direction)) return original;
     }
     if (entry?.masked) {
       try {
-        const { text: masked } = readTranslationEntry(protectedText.masked, entry.masked, direction, protectedText);
+        const { text: masked } = readTranslationEntry(protectedText.masked, entry.masked, direction, protectedText, context);
         entry = { value: protectedText.restore(masked), expires: entry.expires };
         cache.set(key, entry);
       } catch {
@@ -409,7 +483,7 @@ export function createTranslator(config, getKey, fetcher = fetch, report = () =>
     }
     if (entry?.value) report("cache_hit");
     else {
-      const run = (sharedSignal) => runTranslation(protectedText, direction, sharedSignal, session, streaming, id, version);
+      const run = (sharedSignal) => runTranslation(protectedText, direction, sharedSignal, session, streaming, id, version, context);
       entry = id ? await subscribe(key, signal, run) : await run(signal);
     }
     if (batch && version !== null) {
@@ -423,13 +497,13 @@ export function createTranslator(config, getKey, fetcher = fetch, report = () =>
     const ids = new Map();
     for (const text of texts) {
       const source = inputSource(text);
-      if (hasChinese(source) && !ids.has(source)) ids.set(source, cacheId(source, session, "en"));
+      if (hasChinese(source) && !ids.has(source) && !localGreeting(source, "en")) ids.set(source, cacheId(source, session, "en"));
     }
     const batch = await lookup(session, [...ids.values()], true, historyKeys);
     batch.ids = ids;
     return {
-      toEnglish: (text) => translate(text, "en", signal, session, false, batch),
-      toChinese: (text, stream) => translate(text, "zh", signal, session, stream, undefined, batch.version),
+      toEnglish: (text) => translate(text, "en", signal, session, false, { batch }),
+      toChinese: (text, stream, context) => translate(text, "zh", signal, session, stream, { ...context, expected: batch.version }),
       history: batch.history,
       saveHistory: disk && batch.version ? (keys, value) => disk.remember(batch.version, keys, value) : undefined,
     };

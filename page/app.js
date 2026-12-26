@@ -264,6 +264,70 @@ async function save(event) {
   }
 }
 
+function diagnosticMessage(code) {
+  const match = /^BILINGUAL_(TRANSLATOR|GATEWAY)_HTTP_(\d+)$/.exec(code);
+  if (match) {
+    const source = match[1] === "TRANSLATOR" ? "翻译服务" : "工作模型";
+    const reason = { 401: "认证失败，请检查密钥", 403: "拒绝访问，请检查供应商权限及网络",
+      429: "请求限流，请稍后重试" }[match[2]] ?? "请求失败";
+    return source + " " + match[2] + " · " + reason;
+  }
+  const reasons = {
+    BILINGUAL_TRANSLATOR_TIMEOUT: "翻译服务超时",
+    BILINGUAL_REQUEST_TIMEOUT: "请求超过总时限",
+    BILINGUAL_GATEWAY_NETWORK: "无法连接工作模型网关",
+    BILINGUAL_TRANSLATOR_NETWORK: "无法连接翻译服务",
+    BILINGUAL_INVALID_REVIEW: "译文审校格式异常",
+    BILINGUAL_TRANSLATOR_NOT_CONFIGURED: "请配置翻译模型和密钥",
+    BILINGUAL_GATEWAY_STREAM_ERROR: "工作模型返回流式错误",
+  };
+  return reasons[code] ?? code;
+}
+
+function diagnosticControls() {
+  const panel = element("diagnostics");
+  const button = element("refresh-stats");
+  const notice = element("stats-status");
+  const duration = (ms) => ms == null ? "—" : ms < 1000 ? ms + " ms" : (ms / 1000).toFixed(2) + " 秒";
+  const percent = (value) => value == null ? "—" : value + "%";
+  async function refreshStats() {
+    if (!panel.open || button.disabled) return;
+    button.disabled = true;
+    notice.textContent = "正在读取统计…";
+    try {
+      const stats = await magpie.stats();
+      element("stats-input").textContent = duration(stats.averageInputMs);
+      element("stats-model").textContent = duration(stats.averageModelMs);
+      element("stats-first").textContent = duration(stats.averageFirstMs);
+      element("stats-hit").textContent = percent(stats.hitRate);
+      element("stats-history").textContent = percent(stats.historyRate);
+      element("stats-retry").textContent = percent(stats.retryRate);
+      element("stats-calls").textContent = stats.calls + " 次 · 失败 " + stats.failures + " 次 · 回退原文 " + stats.fallbacks + " 次";
+      element("stats-tokens").textContent = stats.reported
+        ? "输入 " + stats.promptTokens.toLocaleString() + " · 输出 " + stats.completionTokens.toLocaleString()
+        : "暂无用量";
+      element("stats-cost").textContent = stats.priced
+        ? stats.estimatedCost.toLocaleString(undefined, { maximumFractionDigits: 6 }) + "（已计价 " + stats.priced + " 次）"
+        : "暂无计价数据";
+      const error = element("stats-error");
+      error.hidden = !stats.lastError;
+      if (stats.lastError) {
+        error.textContent = "最近异常 · " + new Date(stats.lastError.at).toLocaleTimeString() + " · " + diagnosticMessage(stats.lastError.code);
+      }
+      element("stats-body").hidden = false;
+      notice.textContent = "今日平均耗时 · " + new Date().toLocaleTimeString() + " 更新";
+    } catch {
+      element("stats-body").hidden = true;
+      notice.textContent = "统计暂不可用，请检查插件服务后重试。";
+    } finally {
+      button.disabled = false;
+    }
+  }
+  button.disabled = false;
+  panel.addEventListener("toggle", refreshStats);
+  button.addEventListener("click", refreshStats);
+}
+
 function cacheControls() {
   const sessions = element("cache-session");
   const single = element("clear-session");
@@ -380,6 +444,7 @@ async function start() {
     try { applyRoute(); } catch (error) { status(error.message, "error"); }
   });
   cacheControls();
+  diagnosticControls();
   for (const id of ["base-url", "translator-model", "enabled", "preview-input", "persistent-cache", "input-translation", "output-translation"]) {
     element(id).addEventListener("input", syncForm);
     element(id).addEventListener("change", syncForm);

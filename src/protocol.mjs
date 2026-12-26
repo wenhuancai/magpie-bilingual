@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { StreamSegments } from "./stream-segments.mjs";
+import { localGreeting, needsTranslation, protect } from "./text.mjs";
 
 const encoder = new TextEncoder();
 const frameFor = (event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
@@ -201,7 +202,7 @@ function* streamText(block, text) {
   }
 }
 
-async function* streamEvents(body, signal, maxTextChars, report, { streamParagraphs, chunkChars }) {
+async function* streamEvents(body, signal, maxTextChars, report, { streamParagraphs, chunkChars, modelContent }) {
   let started = false;
   let stopped = false;
   let current;
@@ -211,7 +212,11 @@ async function* streamEvents(body, signal, maxTextChars, report, { streamParagra
     const { event } = parseFrame(raw);
     if (!event || event.type === "ping") { yield raw; continue; }
     if (stopped) throw new Error("BILINGUAL_SSE_AFTER_STOP");
-    if (event.type === "error") { yield raw; return; }
+    if (event.type === "error") {
+      report("gateway_failure", { reason: "BILINGUAL_GATEWAY_STREAM_ERROR" });
+      yield raw;
+      return;
+    }
 
     if (event.type === "message_start") {
       if (started || event.message?.role !== "assistant" || event.message.content?.length) {
@@ -229,6 +234,7 @@ async function* streamEvents(body, signal, maxTextChars, report, { streamParagra
       }
       lastIndex = event.index;
       const { type } = event.content_block;
+      if (event.content_block.text || event.content_block.thinking || type === "tool_use") modelContent?.();
       if (!ALLOWED_BLOCKS.has(type)) throw new Error("BILINGUAL_SSE_UNKNOWN_BLOCK");
       current = {
         index: event.index,
@@ -252,6 +258,7 @@ async function* streamEvents(body, signal, maxTextChars, report, { streamParagra
 
     if (event.type === "content_block_delta") {
       if (!current || current.index !== event.index) throw new Error("BILINGUAL_SSE_INVALID_INDEX");
+      if (event.delta?.text || event.delta?.thinking || event.delta?.partial_json) modelContent?.();
       if (current.type !== "text") {
         const allowed = current.type === "thinking"
           ? ["thinking_delta", "signature_delta"]
@@ -327,16 +334,69 @@ async function* streamEvents(body, signal, maxTextChars, report, { streamParagra
   if (!stopped) throw new Error("BILINGUAL_SSE_TRUNCATED");
 }
 
+function paragraphEvent(event) {
+  const { block, text } = event;
+  if (!block?.segments || !text?.trim()) return event;
+  const source = text.trim();
+  const before = block.previous;
+  const first = !block.hasProse;
+  block.previous = undefined;
+  if (!needsTranslation(source, "zh") || localGreeting(text, "zh") || /^[\[{]/.test(source)) return event;
+  const protectedText = protect(text);
+  if (!needsTranslation(protectedText.plain, "zh")) return event;
+  block.hasProse = true;
+  const excerpt = protectedText.masked.replace(/__BP_[a-f0-9]+_\d+__/g, "[…]").trim();
+  if (/\s/.test(excerpt)) block.previous = excerpt.slice(-240);
+  const canGroup = !first && text.length <= 160 && source === excerpt
+    && source.includes(" ") && /^[A-Za-z][A-Za-z ,.’'!?-]*[.!?]$/.test(source);
+  return { ...event, before, canGroup };
+}
+
+// Only look ahead after the first paragraph. Keep one outstanding read when
+// the deadline expires, so a slow upstream can neither stall nor lose a piece.
+async function* groupParagraphs(events, chunkChars) {
+  const read = () => events.next().then(({ value, done }) => done ? null : paragraphEvent(value));
+  let next;
+  try {
+    while (true) {
+      const head = await (next ?? read());
+      if (!head) return;
+      next = undefined;
+      if (!head.canGroup) {
+        yield head;
+        continue;
+      }
+      const parts = [head];
+      let length = head.text.length;
+      let timer;
+      const deadline = new Promise((resolve) => { timer = setTimeout(resolve, 40); });
+      try {
+        while (parts.length < 4 && length < chunkChars && /\n\s*\n\s*$/.test(parts.at(-1).text)) {
+          next = read();
+          const part = await Promise.race([next, deadline]);
+          if (!part?.canGroup || part.block !== head.block || length + part.text.length + 2 > chunkChars
+            || parts.some((other) => other.text.trim() === part.text.trim())) break;
+          parts.push(part);
+          length += part.text.length + 2;
+          next = undefined;
+        }
+      } finally { clearTimeout(timer); }
+      yield { ...head, parts };
+    }
+  } finally { void events.return().catch(() => {}); }
+}
+
 // Queue only a bounded number of reads. The head can be delivered even if
 // the next upstream frame has not arrived, and only the consumer writes SSE.
-async function* orderedFrames(events, translate, signal, { concurrency = 1, remember }) {
+async function* orderedFrames(events, translate, signal, { concurrency = 1, remember, translatedContent }) {
   const pending = [];
   let failed = false;
   function schedule() {
     const task = events.next().then(async ({ value, done }) => {
       signal.throwIfAborted();
       if (failed || done || !value.text) return value;
-      return { block: value.block, text: await translate(value.text) };
+      const parts = value.parts ?? [value];
+      return { block: value.block, parts, translations: await translate(parts) };
     });
     // Later jobs can fail before their turn. Observe the rejection immediately.
     pending.push(task.catch((error) => {
@@ -359,6 +419,11 @@ async function* orderedFrames(events, translate, signal, { concurrency = 1, reme
       } else if (event.raw) {
         event.block.output += event.original;
         yield event.raw;
+      } else if (event.translations) {
+        for (const [index, text] of event.translations.entries()) {
+          translatedContent?.(event.parts[index].text, text);
+          yield* writeText(event.block, text);
+        }
       } else {
         yield* writeText(event.block, event.text ?? event.original);
       }
@@ -371,7 +436,7 @@ async function* orderedFrames(events, translate, signal, { concurrency = 1, reme
 
 export function translateStream(body, translate, signal, maxTextChars, report, cancel, finish, options = {}) {
   const events = streamEvents(body, signal, maxTextChars, report, options);
-  const iterator = orderedFrames(events, translate, signal, options);
+  const iterator = orderedFrames(groupParagraphs(events, options.chunkChars), translate, signal, options);
   let cancelled = false;
   return new ReadableStream({
     async pull(controller) {
@@ -386,7 +451,8 @@ export function translateStream(body, translate, signal, maxTextChars, report, c
         }
       } catch (error) {
         if (cancelled) return;
-        const code = /^BILINGUAL_[A-Z0-9_]+$/.test(error.message) ? error.message : "BILINGUAL_STREAM_FAILED";
+        let code = /^BILINGUAL_[A-Z0-9_]+$/.test(error?.message) ? error.message : "BILINGUAL_STREAM_FAILED";
+        if (signal.reason?.name === "TimeoutError") code = "BILINGUAL_REQUEST_TIMEOUT";
         report("stream_failure", { reason: code });
         cancel();
         finish();

@@ -3,24 +3,27 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createBridge } from "../src/bridge.mjs";
-import { rawResponse, sections, translationInput } from "../test/fixtures/translation.mjs";
+import { translationResponse, translationInput } from "../test/fixtures/translation.mjs";
 
 const gateway = "http://127.0.0.1:3425";
 const endpoint = "https://bilingual.invalid/v1/messages";
 const cases = [
   {
     name: "short",
+    expectedCalls: 0,
     question: ["你好", "Hello"],
-    paragraphs: [["Hello there.", "你好。"]],
+    paragraphs: [["Hello!", "你好！"]],
   },
   {
     name: "approval",
+    expectedCalls: 2,
     question: ["只分析，先别改代码，等我确认后再提交。",
       "Only analyze. Do not edit the code yet. Wait for my confirmation before committing."],
     paragraphs: [["I did not commit or push.", "我没有提交或推送。"]],
   },
   {
     name: "stream",
+    expectedCalls: 3,
     question: ["检查项目状态。", "Check the project status."],
     paragraphs: [
       ["The build succeeded.", "构建成功。"],
@@ -55,21 +58,24 @@ async function fixture(translate, upstream, persistentCache = false) {
       const { messages } = JSON.parse(init.body);
       if (url === gateway + "/v1/messages") return upstream(messages);
       assert.equal(url, "https://api.deepseek.com/chat/completions");
-      const output = sections("=", translate(translationInput(messages).source.trim()), "OK");
+      assert.doesNotMatch(messages[0].content, /<review>/);
+      const output = translate(translationInput(messages).source.trim());
       calls.push({ messages, output, bytes: Buffer.byteLength(init.body) });
-      return rawResponse(output);
+      return translationResponse(output);
     },
   });
   return { bridge, calls };
 }
 
-async function measureChat({ name, question, paragraphs }) {
+async function measureChat({ name, question, paragraphs, expectedCalls }) {
   const translations = new Map([question, ...paragraphs]);
   const stream = assistantStream(paragraphs.map(([source]) => source).join("\n\n"));
   const expected = paragraphs.map(([, text]) => text).join("\n\n");
   const { bridge, calls } = await fixture((source) => {
-    assert.ok(translations.has(source), source);
-    return translations.get(source);
+    return source.split("\n\n").map((part) => {
+      assert.ok(translations.has(part), part);
+      return translations.get(part);
+    }).join("\n\n");
   }, (messages) => {
     assert.equal(messages[0].content, question[1]);
     return new Response(stream, { headers: { "content-type": "text/event-stream" } });
@@ -87,7 +93,7 @@ async function measureChat({ name, question, paragraphs }) {
     const events = raw.split("\n").filter((line) => line.startsWith("data:")).map((line) => JSON.parse(line.slice(5)));
     assert.equal(events.at(-1).type, "message_stop");
     assert.equal(events.map((event) => event.delta?.text ?? "").join(""), expected);
-    assert.equal(calls.length, 1 + paragraphs.length);
+    assert.equal(calls.length, expectedCalls);
     if (run >= 10) times.push(elapsed);
   }
   times.sort((a, b) => a - b);

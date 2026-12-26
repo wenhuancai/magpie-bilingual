@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { translationInput, translationResponse } from "./fixtures/translation.mjs";
+import { reviewResponse, translationInput, translationResponse } from "./fixtures/translation.mjs";
 import { configuration } from "../src/config.mjs";
 import { createTranslator } from "../src/translator.mjs";
 
@@ -8,6 +8,7 @@ import { createTranslator } from "../src/translator.mjs";
 // Exercise the production transport and final validator with synthetic completions.
 const examples = {
   en: [
+    ["测试通过后再推送，失败就停止。", "Push only after the tests pass; stop if they fail.", "Push only if the tests fail."],
     ["提交吧", "Commit the changes.", "Proceed."],
     ["推送吧", "Please push.", "Please commit and push."],
     ["好的，提交代码吧", "Okay, commit the code.", "Okay, commit the code and push."],
@@ -47,6 +48,7 @@ const examples = {
     ["测试通过后才可部署。", "Deploy only after tests pass.", "Deploy before tests pass."],
   ],
   zh: [
+    ["I have committed but not pushed.", "我已提交，但没有推送。", "我已提交，但禁止推送。"],
     ["The build failed.", "构建失败。", "构建成功。"],
     ["All tests passed.", "所有测试都通过了。", "所有测试都失败了。"],
     ["Go ahead.", "继续吧。", "可以部署了。"],
@@ -87,13 +89,13 @@ const config = await configuration({ gateway: "http://127.0.0.1:3425",
 
 for (const [direction, rows] of Object.entries(examples)) {
   for (const [source, good, bad] of rows) {
-    test(direction + " DSH reviews and retains meaning: " + source, async () => {
+    test(direction + " validates direct translations for meaning: " + source, async () => {
       let accept = false;
       const translate = createTranslator(config, async () => "synthetic", async (_url, init) => {
         const { messages } = JSON.parse(init.body);
         const input = translationInput(messages);
         assert.equal(input.source, source);
-        return accept ? translationResponse(good, bad, "Corrected scope") : translationResponse(bad);
+        return translationResponse(accept ? good : bad);
       });
       const run = () => translate(source, direction, AbortSignal.timeout(2000), "session");
       await assert.rejects(run(), /BILINGUAL_CONSTRAINT_MISMATCH/);
@@ -121,12 +123,32 @@ test("adjacent context stays within masked text and never becomes part of the tr
   assert.doesNotMatch(JSON.stringify(calls), /secretCode/);
 });
 
+test("an extra translated context line forces an isolated retry before caching", async () => {
+  const calls = [];
+  const settings = { ...config, translator: { ...config.translator, chunkChars: 100, retries: 1 } };
+  const translate = createTranslator(settings, async () => "fixture", async (_url, init) => {
+    const input = translationInput(JSON.parse(init.body).messages);
+    calls.push(input);
+    if (input.source.trim() === "继续") return translationResponse("Continue");
+    if (input.retry) return reviewResponse("Review the configuration.");
+    return translationResponse("Review the configuration.\nContinue");
+  });
+  const source = "检查配置".repeat(25) + "\n继续";
+  for (let i = 0; i < 2; i++) {
+    assert.equal(await translate(source, "en", AbortSignal.timeout(2000), "long"), "Review the configuration.\nContinue");
+  }
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0].after, "继续");
+  assert.equal(calls[2].after, undefined);
+  assert.match(calls[2].retry, /single source line/);
+});
+
 test("the preview example keeps separate scopes for editing and approval to commit", async () => {
   const source = "只分析，先别改代码，等我确认后再提交。";
   const good = "Only analyze. Do not edit the code yet. Wait for my confirmation before committing.";
   const bad = "Only analyze. Do not edit until I confirm. Commit now.";
   let final = bad;
-  const translate = createTranslator(config, async () => "fixture", async () => translationResponse(final, bad, "Checked"));
+  const translate = createTranslator(config, async () => "fixture", async () => translationResponse(final));
   const run = () => translate(source, "en", AbortSignal.timeout(2000));
   await assert.rejects(run(), /BILINGUAL_CONSTRAINT_MISMATCH/);
   final = good;
